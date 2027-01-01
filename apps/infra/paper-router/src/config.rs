@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use crate::scale::ScaleCfg;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// Only get_screenshot, export and export_combined_pdf may use an extra.
@@ -28,6 +30,12 @@ pub struct Config {
     pub edit_wait: Duration,
     /// How long a turn stays held after an edit failed in an unsafe way.
     pub quarantine: Duration,
+    pub scale: ScaleCfg,
+    /// Prometheus for the memory ratios. None: the memory rules are off.
+    pub prom_url: Option<String>,
+    pub primary_mem_query: Option<String>,
+    pub worker_mem_query: Option<String>,
+    pub mem_poll: Duration,
 }
 
 /// The token must not reach logs.
@@ -49,6 +57,10 @@ impl std::fmt::Debug for Config {
             .field("drain_max", &self.drain_max)
             .field("edit_wait", &self.edit_wait)
             .field("quarantine", &self.quarantine)
+            .field("scale", &self.scale)
+            .field("primary_mem_query", &self.primary_mem_query)
+            .field("worker_mem_query", &self.worker_mem_query)
+            .field("mem_poll", &self.mem_poll)
             .finish()
     }
 }
@@ -63,6 +75,20 @@ fn secs(name: &str, default: f64) -> Result<Duration, String> {
             .ok_or_else(|| format!("{name} must be a number of seconds")),
         Err(_) => Ok(Duration::from_secs_f64(default)),
     }
+}
+
+fn num<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
+    match std::env::var(name) {
+        Ok(v) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("{name} must be a number")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn opt(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// "http://host:port" (optional trailing slash) into host and port.
@@ -110,6 +136,18 @@ impl Config {
             drain_max: secs("DRAIN_MAX_SECONDS", 120.0)?,
             edit_wait: secs("EDIT_WAIT_SECONDS", 60.0)?,
             quarantine: secs("EDIT_QUARANTINE_SECONDS", 120.0)?,
+            scale: ScaleCfg {
+                wake1: num("SCALE_WAKE1", 2)?,
+                wake2: num("SCALE_WAKE2", 4)?,
+                sustain: Duration::from_millis(num("SCALE_SUSTAIN_MS", 2000)?),
+                quiet: secs("SCALE_QUIET_SECS", 60.0)?,
+                primary_mem: num("SCALE_PRIMARY_MEM_PCT", 80.0_f64)? / 100.0,
+                worker_mem: num("SCALE_WORKER_MEM_PCT", 70.0_f64)? / 100.0,
+            },
+            prom_url: opt("PROM_URL"),
+            primary_mem_query: opt("PRIMARY_MEM_QUERY"),
+            worker_mem_query: opt("WORKER_MEM_QUERY"),
+            mem_poll: secs("MEM_POLL_SECS", 15.0)?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -123,6 +161,31 @@ impl Config {
             if parse_url(e).is_none() {
                 return Err("every EXTRAS entry must look like http://host:port".into());
             }
+        }
+        if self
+            .prom_url
+            .as_deref()
+            .is_some_and(|u| parse_url(u).is_none())
+        {
+            return Err("PROM_URL must look like http://host:port".into());
+        }
+        if self.scale.wake1 == 0 {
+            return Err("SCALE_WAKE1 must be above 0".into());
+        }
+        if self.scale.wake2 < self.scale.wake1 {
+            return Err("SCALE_WAKE2 must not be below SCALE_WAKE1".into());
+        }
+        for (name, ratio) in [
+            ("SCALE_PRIMARY_MEM_PCT", self.scale.primary_mem),
+            ("SCALE_WORKER_MEM_PCT", self.scale.worker_mem),
+        ] {
+            // Not a number is in no range.
+            if !(0.0..=1.0).contains(&ratio) {
+                return Err(format!("{name} must be from 0 to 100"));
+            }
+        }
+        if self.mem_poll.is_zero() {
+            return Err("MEM_POLL_SECS must be above 0".into());
         }
         if !self.extras.is_empty() && self.token.is_empty() {
             return Err("ROUTER_TOKEN is required when EXTRAS is set".into());
@@ -148,6 +211,11 @@ impl Config {
             drain_max: Duration::from_secs(5),
             edit_wait: Duration::from_secs(5),
             quarantine: Duration::from_millis(500),
+            scale: ScaleCfg::default(),
+            prom_url: None,
+            primary_mem_query: None,
+            worker_mem_query: None,
+            mem_poll: Duration::from_secs(15),
         }
     }
 }
@@ -155,6 +223,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_settings_are_checked() {
+        let with = |f: fn(&mut ScaleCfg)| {
+            let mut c = Config::for_test("http://h:1", &[], Mode::All);
+            f(&mut c.scale);
+            c.validate()
+        };
+        assert!(with(|_| {}).is_ok());
+        assert!(with(|s| s.wake1 = 0).is_err());
+        assert!(with(|s| s.wake2 = 1).is_err());
+        assert!(with(|s| s.wake2 = s.wake1).is_ok());
+        assert!(with(|s| s.primary_mem = f64::NAN).is_err());
+        assert!(with(|s| s.worker_mem = f64::INFINITY).is_err());
+        assert!(with(|s| s.primary_mem = -0.01).is_err());
+        assert!(with(|s| s.worker_mem = 1.01).is_err());
+        assert!(with(|s| (s.primary_mem, s.worker_mem) = (0.0, 1.0)).is_ok());
+    }
 
     #[test]
     fn urls() {

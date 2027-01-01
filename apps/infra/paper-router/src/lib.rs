@@ -8,7 +8,9 @@
 pub mod config;
 pub mod metrics;
 pub mod proto;
+pub mod queue;
 pub mod router;
+pub mod scale;
 pub mod state;
 
 pub use config::{Config, Mode};

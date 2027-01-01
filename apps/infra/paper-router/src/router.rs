@@ -26,13 +26,15 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::config::{parse_url, Config, Mode};
 use crate::metrics::Metrics;
 use crate::proto::{self, Call, Group, Parsed};
+use crate::queue::{HeavyQueue, May, Slot, Waiting};
+use crate::scale::{encode, prom_value, Scaler, Seen};
 use crate::state::{choose, lock, Backend, Files, Hold, LoadGuard, Lock, SessSlot};
 
 pub type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -43,6 +45,26 @@ const TOKEN_HEADER: &str = "x-paper-router-token";
 const EXTRA_PATH: &str = "/mcp";
 const SESSION_HEADER: &str = "mcp-session-id";
 const INITS_CAP: usize = 2000;
+/// A pod that was removed must fail fast, and as a failure that is safe to retry.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const SCALE_TICK: Duration = Duration::from_millis(200);
+/// How often to probe an extra that is wanted and not yet there.
+const WAKE_PROBE: Duration = Duration::from_secs(1);
+
+/// One memory ratio from Prometheus.
+#[derive(Default)]
+struct Mem {
+    value: Mutex<Option<(f64, Instant)>>,
+}
+
+impl Mem {
+    /// None when missing, or older than three polls.
+    fn get(&self, poll: Duration) -> Option<f64> {
+        lock(&self.value)
+            .filter(|(_, at)| at.elapsed() <= poll * 3)
+            .map(|(v, _)| v)
+    }
+}
 
 fn full(b: impl Into<Bytes>) -> Body {
     Full::new(b.into())
@@ -204,6 +226,13 @@ pub struct App {
     rng: AtomicU64,
     /// Makes choosing a backend and counting the call one step.
     pick_lock: Mutex<()>,
+    pub queue: Arc<HeavyQueue>,
+    /// Extras the scaler wants now.
+    desired: AtomicUsize,
+    primary_mem: Mem,
+    worker_mem: Mem,
+    /// Wakes the probes of absent extras when more are wanted.
+    wake: Notify,
 }
 
 impl App {
@@ -231,7 +260,10 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1);
-        let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let queue = HeavyQueue::new(backends.clone());
         Arc::new(App {
             cfg,
             client,
@@ -244,6 +276,11 @@ impl App {
             ids: AtomicU64::new(secs * 1_000_000),
             rng: AtomicU64::new(secs | 1),
             pick_lock: Mutex::new(()),
+            queue,
+            desired: AtomicUsize::new(0),
+            primary_mem: Mem::default(),
+            worker_mem: Mem::default(),
+            wake: Notify::new(),
         })
     }
 
@@ -272,28 +309,156 @@ impl App {
         }
     }
 
-    fn pick(&self, heavy: bool, random_ties: bool) -> usize {
+    /// Choose a backend for an edit and count the call as waiting there, in one step.
+    fn pick_guard(&self) -> (Arc<Backend>, LoadGuard) {
+        let _g = lock(&self.pick_lock);
         let loads: Vec<usize> = self
             .backends
             .iter()
-            .map(|b| {
-                if heavy {
-                    b.heavy.load(Ordering::Relaxed)
-                } else {
-                    b.running.load(Ordering::Relaxed) + b.waiting.load(Ordering::Relaxed)
-                }
-            })
+            .map(|b| b.running.load(Ordering::Relaxed) + b.waiting.load(Ordering::Relaxed))
             .collect();
         let healthy: Vec<bool> = self.backends.iter().map(|b| b.is_healthy()).collect();
-        choose(&loads, &healthy, self.rand(), random_ties)
+        let b = self.backends[choose(&loads, &healthy, self.rand(), true)].clone();
+        let lg = LoadGuard::waiting(&b, false);
+        (b, lg)
     }
 
-    /// Choose a backend and count the call as waiting there, in one step.
-    fn pick_guard(&self, heavy: bool, random_ties: bool) -> (Arc<Backend>, LoadGuard) {
-        let _g = lock(&self.pick_lock);
-        let b = self.backends[self.pick(heavy, random_ties)].clone();
-        let lg = LoadGuard::waiting(&b, heavy);
-        (b, lg)
+    // ---------- scale ----------
+
+    /// Heavy calls queued or running, plus, in mode all, the edits queued or running. In
+    /// heavy-only mode an edit never uses an extra.
+    pub fn demand(&self) -> usize {
+        let edits = match self.cfg.mode {
+            Mode::All => self.files.edit_demand(),
+            Mode::HeavyOnly => 0,
+        };
+        self.queue.in_flight() + edits
+    }
+
+    /// Changes when work that counts as demand arrived.
+    fn arrivals(&self) -> (u64, u64) {
+        let edits = match self.cfg.mode {
+            Mode::All => self.files.mark(),
+            Mode::HeavyOnly => 0,
+        };
+        (edits, self.queue.issued())
+    }
+
+    pub fn desired_replicas(&self) -> usize {
+        self.desired.load(Ordering::Relaxed)
+    }
+
+    async fn scale_loop(self: Arc<Self>) {
+        let mut scaler = Scaler::new(self.cfg.scale.clone());
+        let mut marks = self.arrivals();
+        let mut tick = tokio::time::interval(SCALE_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let now_marks = self.arrivals();
+            if now_marks != marks {
+                marks = now_marks;
+                scaler.touch();
+            }
+            let seen = Seen {
+                demand: self.demand(),
+                primary_mem: self.primary_mem.get(self.cfg.mem_poll),
+                worker_mem: self.worker_mem.get(self.cfg.mem_poll),
+                healthy_extras: self
+                    .backends
+                    .iter()
+                    .skip(1)
+                    .filter(|b| b.is_healthy())
+                    .count(),
+            };
+            let level = scaler.step(Instant::now(), seen);
+            let old = self.desired.swap(level, Ordering::Relaxed);
+            if old != level {
+                info!(
+                    "wanted extras: {old} -> {level} (demand {}, primary mem {:?}, worker mem {:?})",
+                    seen.demand, seen.primary_mem, seen.worker_mem
+                );
+                if level > old {
+                    self.wake.notify_waiters();
+                }
+            }
+        }
+    }
+
+    async fn query(&self, base: &str, query: &str) -> Option<f64> {
+        let url = format!(
+            "{}/api/v1/query?query={}",
+            base.trim_end_matches('/'),
+            encode(query)
+        );
+        let req = Request::builder().uri(url).body(empty()).ok()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = self.client.request(req).await.ok()?;
+            let body = Limited::new(resp.into_body(), 1 << 20)
+                .collect()
+                .await
+                .ok()?;
+            prom_value(&body.to_bytes())
+        })
+        .await
+        .ok()?
+    }
+
+    async fn mem_loop(self: Arc<Self>) {
+        let Some(base) = self.cfg.prom_url.clone() else {
+            info!("PROM_URL is not set: memory rules are off");
+            return;
+        };
+        let rules = [
+            ("primary", &self.cfg.primary_mem_query, &self.primary_mem),
+            ("worker", &self.cfg.worker_mem_query, &self.worker_mem),
+        ];
+        let mut known: [Option<bool>; 2] = [None, None];
+        loop {
+            for (i, (name, query, mem)) in rules.iter().enumerate() {
+                let v = match query {
+                    Some(q) => self.query(&base, q).await,
+                    None => None,
+                };
+                if let Some(v) = v {
+                    *lock(&mem.value) = Some((v, Instant::now()));
+                } else {
+                    *lock(&mem.value) = None;
+                }
+                if known[i] != Some(v.is_some()) {
+                    known[i] = Some(v.is_some());
+                    if v.is_some() {
+                        info!("{name} memory ratio is available");
+                    } else {
+                        warn!("{name} memory ratio is missing: its rule is off");
+                    }
+                }
+            }
+            tokio::time::sleep(self.cfg.mem_poll).await;
+        }
+    }
+
+    /// Text for GET /metrics.
+    fn metrics_text(&self) -> String {
+        let mut o = self
+            .metrics
+            .render(&self.backends, self.files.len(), self.queue.queued());
+        let mut gauge = |name: &str, v: String| {
+            o.push_str(&format!("# TYPE {name} gauge\n{name} {v}\n"));
+        };
+        gauge("paper_router_demand", self.demand().to_string());
+        gauge(
+            "paper_router_desired_replicas",
+            self.desired_replicas().to_string(),
+        );
+        // An unknown ratio has no series.
+        if let Some(v) = self.primary_mem.get(self.cfg.mem_poll) {
+            gauge("paper_router_primary_mem_ratio", v.to_string());
+        }
+        if let Some(v) = self.worker_mem.get(self.cfg.mem_poll) {
+            gauge("paper_router_worker_mem_ratio", v.to_string());
+        }
+        o
     }
 
     // ---------- serving ----------
@@ -331,9 +496,17 @@ impl App {
             };
             let app = self.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<Incoming>| {
-                    let text = app.metrics.render(&app.backends, app.files.len());
-                    async move { Ok::<_, Infallible>(Response::new(full(text))) }
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let resp = if req.uri().path() == "/scale" {
+                        json_resp(
+                            json!({"replicas": app.desired_replicas(), "demand": app.demand()})
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else {
+                        Response::new(full(app.metrics_text()))
+                    };
+                    async move { Ok::<_, Infallible>(resp) }
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
@@ -342,19 +515,33 @@ impl App {
         }
     }
 
-    /// Health probes for the extras and eviction of idle state.
+    /// Health probes for the extras, the scale signal and eviction of idle state.
     pub fn spawn_background(self: &Arc<Self>) {
-        for b in self.backends.iter().skip(1) {
+        for (i, b) in self.backends.iter().enumerate().skip(1) {
             let app = self.clone();
             let b = b.clone();
             tokio::spawn(async move {
                 loop {
                     let ok = app.probe(&b).await;
                     app.set_health(&b, ok);
-                    tokio::time::sleep(app.cfg.probe_every).await;
+                    if ok {
+                        tokio::time::sleep(app.cfg.probe_every).await;
+                        continue;
+                    }
+                    let every = if i <= app.desired_replicas() {
+                        app.cfg.probe_every.min(WAKE_PROBE)
+                    } else {
+                        app.cfg.probe_every
+                    };
+                    tokio::select! {
+                        _ = tokio::time::sleep(every) => {}
+                        _ = app.wake.notified() => {}
+                    }
                 }
             });
         }
+        tokio::spawn(self.clone().scale_loop());
+        tokio::spawn(self.clone().mem_loop());
         let app = self.clone();
         tokio::spawn(async move {
             loop {
@@ -388,8 +575,20 @@ impl App {
         if was != ok {
             if ok {
                 info!("backend {} is healthy", b.name);
+                // Waiting heavy calls take the new copy at once.
+                self.queue.pump();
             } else {
-                warn!("backend {} is unhealthy", b.name);
+                // Removing a copy that is not wanted is the normal way down.
+                let wanted = self
+                    .backends
+                    .iter()
+                    .position(|x| Arc::ptr_eq(x, b))
+                    .is_some_and(|i| i <= self.desired_replicas());
+                if wanted {
+                    warn!("backend {} is unhealthy", b.name);
+                } else {
+                    info!("backend {} is gone", b.name);
+                }
                 let gone = b.clear_sessions();
                 self.close_sessions(b, gone);
             }
@@ -629,64 +828,125 @@ impl App {
                             .await;
                     }
                 }
-                let lg = LoadGuard::waiting(&self.backends[0], false);
-                self.primary_stream(&parts, &pq, bytes, group, t0, active, lg)
+                let mut lg = LoadGuard::waiting(&self.backends[0], false);
+                lg.start();
+                self.primary_stream(&parts, &pq, bytes, group, t0, active, keep(lg))
                     .await
             }
             Group::Heavy => {
-                let (b, lg) = self.pick_guard(true, false);
-                if b.is_primary {
-                    if all {
-                        if let Some(f) = &call.file_id {
-                            self.files
-                                .gate_from(Some(f), cutoff, settle, self.cfg.gate_max)
-                                .await;
-                        }
-                    }
-                    return self
-                        .primary_stream(&parts, &pq, bytes, group, t0, active, lg)
-                        .await;
-                }
-                let (tx, rx) = oneshot::channel();
-                let app = self.clone();
-                tokio::spawn(async move {
-                    let mut lg = lg;
-                    let gated = app
-                        .files
-                        .gate_from(call.file_id.as_deref(), cutoff, settle, app.cfg.gate_max)
-                        .await;
-                    app.metrics.waited("heavy", t0.elapsed().as_secs_f64());
-                    if gated {
-                        lg.start();
-                        match app.call_extra(&b, &sid, &call, &bytes).await {
-                            Ok(r) => {
-                                app.metrics.call("heavy", &b.name);
-                                // The reply body keeps the call counted until it is written.
-                                let resp = with_keep(app.extra_response(r), vec![keep(active)]);
-                                let _ = tx.send(resp);
-                                return;
-                            }
-                            Err(f) => {
-                                app.extra_failed(&b, f);
-                            }
-                        }
-                    } else {
-                        app.metrics.failover("gate");
-                    }
-                    drop(lg);
+                self.heavy_call(parts, pq, bytes, call, sid, cutoff, t0, active)
+                    .await
+            }
+        }
+    }
 
-                    let lg = LoadGuard::waiting(&app.backends[0], true);
+    /// Wait in the router's queue for a free heavy slot, then run there. The wait is in
+    /// this future, so a client that goes away gives its place up. A call that was sent
+    /// runs in its own task and keeps the slot until the backend answers.
+    #[allow(clippy::too_many_arguments)]
+    async fn heavy_call(
+        self: Arc<Self>,
+        parts: Parts,
+        pq: String,
+        bytes: Bytes,
+        call: Call,
+        sid: String,
+        cutoff: u64,
+        t0: Instant,
+        mut active: ActiveGuard,
+    ) -> Response<Body> {
+        let all = self.cfg.mode == Mode::All;
+        let seq = self.queue.ticket();
+        // Whether earlier edits ended in time; None while waiting for them.
+        let mut gated: Option<bool> = None;
+        let mut extra_failed = false;
+        // The place taken again after a failure on an extra.
+        let mut requeued: Option<Waiting> = None;
+        let died = || {
+            text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "paper-router: call task ended",
+            )
+        };
+        loop {
+            // The primary holds the document, so only mode all makes it wait for edits.
+            let may = |gated: Option<bool>| May {
+                primary: !all || gated.is_some(),
+                extra: !extra_failed && gated == Some(true),
+            };
+            let slot: Slot = {
+                let mut place = requeued
+                    .take()
+                    .unwrap_or_else(|| self.queue.enqueue(seq, may(gated)));
+                let gate = self.files.gate_from(
+                    call.file_id.as_deref(),
+                    cutoff,
+                    self.cfg.settle,
+                    self.cfg.gate_max,
+                );
+                tokio::pin!(gate);
+                loop {
+                    tokio::select! {
+                        s = &mut place.rx => match s {
+                            Ok(s) => break s,
+                            Err(_) => return died(),
+                        },
+                        ok = &mut gate, if gated.is_none() => {
+                            gated = Some(ok);
+                            if !ok && self.backends.iter().skip(1).any(|b| b.is_healthy()) {
+                                self.metrics.failover("gate");
+                            }
+                            self.queue.allow(seq, may(gated));
+                        }
+                    }
+                }
+            };
+            let app = self.clone();
+            if slot.backend.is_primary {
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
                     let resp = app
-                        .primary_stream(&parts, &pq, bytes, group, t0, active, lg)
+                        .primary_stream(&parts, &pq, bytes, Group::Heavy, t0, active, keep(slot))
                         .await;
                     let _ = tx.send(resp);
                 });
-                rx.await.unwrap_or_else(|_| {
-                    text_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "paper-router: call task ended",
-                    )
-                })
+                return rx.await.unwrap_or_else(|_| died());
+            }
+            self.metrics.waited("heavy", t0.elapsed().as_secs_f64());
+            let (tx, rx) = oneshot::channel();
+            let (c, s, body) = (call.clone(), sid.clone(), bytes.clone());
+            tokio::spawn(async move {
+                let b = slot.backend.clone();
+                match app.call_extra(&b, &s, &c, &body).await {
+                    Ok(r) => {
+                        app.metrics.call("heavy", &b.name);
+                        // The reply body keeps the call counted until it is written.
+                        let resp = with_keep(app.extra_response(r), vec![keep(active)]);
+                        drop(slot);
+                        let _ = tx.send(Ok(resp));
+                    }
+                    Err(f) => {
+                        // Marked unhealthy before the slot is free, so no call follows.
+                        app.extra_failed(&b, f);
+                        // Queued again before the slot is free, for the primary only.
+                        let only_primary = May {
+                            primary: true,
+                            extra: false,
+                        };
+                        let place = slot.requeue(seq, only_primary);
+                        // A client that went away drops the place with the message.
+                        let _ = tx.send(Err((active, place)));
+                    }
+                }
+            });
+            match rx.await {
+                Ok(Ok(resp)) => return resp,
+                Ok(Err((a, place))) => {
+                    active = a;
+                    requeued = Some(place);
+                    extra_failed = true;
+                }
+                Err(_) => return died(),
             }
         }
     }
@@ -755,7 +1015,7 @@ impl App {
         // Only a plain edit of a named file may leave the primary.
         let routable = all && job.lock.files.len() == 1 && !job.lock.global && job.call.is_some();
         let (b, mut lg) = if routable {
-            self.pick_guard(false, true)
+            self.pick_guard()
         } else {
             (
                 self.backends[0].clone(),
@@ -804,10 +1064,14 @@ impl App {
     }
 
     fn extra_failed(self: &Arc<Self>, b: &Arc<Backend>, f: Fail) {
-        warn!(
-            "call failed on {}: {} (safe to retry: {})",
-            b.name, f.reason, f.safe
-        );
+        if f.reason == "draining" {
+            info!("backend {} is draining, call moved", b.name);
+        } else {
+            warn!(
+                "call failed on {}: {} (safe to retry: {})",
+                b.name, f.reason, f.safe
+            );
+        }
         self.metrics.failover(f.reason);
         self.set_health(b, false);
     }
@@ -831,16 +1095,15 @@ impl App {
         group: Group,
         t0: Instant,
         active: ActiveGuard,
-        mut lg: LoadGuard,
+        load: Keep,
     ) -> Response<Body> {
         let b = self.backends[0].clone();
-        lg.start();
         self.metrics
             .waited(group.as_str(), t0.elapsed().as_secs_f64());
         self.metrics.call(group.as_str(), "primary");
         let req = self.build_request(&b, Method::POST, pq, &parts.headers, full(bytes));
         match self.client.request(req).await {
-            Ok(r) => with_keep(Self::wrap_response(r), vec![keep(lg), keep(active)]),
+            Ok(r) => with_keep(Self::wrap_response(r), vec![load, keep(active)]),
             Err(e) => {
                 warn!("primary request failed: {e}");
                 text_resp(StatusCode::BAD_GATEWAY, "paper-router: primary unreachable")

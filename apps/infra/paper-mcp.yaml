@@ -725,14 +725,27 @@ spec:
         volumeMounts:
         - mountPath: /etc/nginx/conf.d
           name: hostfix-conf
-      # TRIAL router: MODE=heavy-only. Screenshots and exports may use an extra copy, edits stay
-      # on the local shim. NO probes on purpose: the image is scratch (no shell) and the router listens
-      # on 127.0.0.1, so no probe can work. A crash restarts only this container (kubelet), never Paper.
+      # Router. MODE=all: screenshots, exports and edits may use an extra copy. Edits of one file
+      # take turns. It also computes how many extras KEDA must run (GET :9104/scale).
+      # NO probes on purpose: the image is scratch (no shell) and the router listens on 127.0.0.1,
+      # so no probe can work. A crash restarts only this container (kubelet), never Paper.
       - name: router
-        image: localhost/paper-router:0.1.0-edcf1a1   # built from apps/infra/paper-router, imported and pinned on both nodes
+        image: localhost/paper-router:0.2.0-keda2   # built from apps/infra/paper-router, imported and pinned on both nodes
         imagePullPolicy: Never
         env:
-        - {name: MODE, value: heavy-only}
+        - {name: MODE, value: all}
+        # Scale signal: wake 1 extra at 2 calls in progress for 2 s, 2 extras at 4. Sleep after 60 s quiet.
+        - {name: SCALE_WAKE1, value: "2"}
+        - {name: SCALE_WAKE2, value: "4"}
+        - {name: SCALE_SUSTAIN_MS, value: "2000"}
+        - {name: SCALE_QUIET_SECS, value: "60"}
+        - {name: SCALE_PRIMARY_MEM_PCT, value: "80"}   # copy 1 above this while busy wakes 1 extra
+        - {name: SCALE_WORKER_MEM_PCT, value: "70"}    # worker above this: no new extra starts
+        - {name: PROM_URL, value: "http://prometheus.infra.svc:9090"}
+        - name: PRIMARY_MEM_QUERY   # fraction of the 1536Mi limit of copy 1
+          value: 'max(container_memory_working_set_bytes{namespace="infra",container="paper",pod=~"paper-mcp-auth-.*"}) / 1610612736'
+        - name: WORKER_MEM_QUERY
+          value: 'max(container_memory_working_set_bytes{job="node-memory",node="portfolio-worker-1"}) / max(machine_memory_bytes{job="node-memory",node="portfolio-worker-1"})'
         - {name: LISTEN, value: "127.0.0.1:8083"}
         - {name: METRICS_LISTEN, value: "0.0.0.0:9104"}   # PLACEHOLDER port: router default
         - {name: PRIMARY, value: "http://127.0.0.1:8082"}
@@ -1230,11 +1243,7 @@ data:
     S(("0.0.0.0", 8091), H).serve_forever()
 ---
 # Extra Paper copies, 0 to 2 replicas, on the worker. They are reached only by the router.
-# KEDA NOTE: `replicas: 0` below is applied by every run of deploy.yml. If KEDA has scaled this
-# StatefulSet up, the next apply sets it back to 0: running extras drain (grace 150 s) and KEDA
-# starts them again within about 15 s. To stop that before enabling KEDA, remove the `replicas`
-# line from git AND first run: kubectl -n infra apply edit-last-applied statefulset/paper-extra
-# (delete the replicas line there too), else the next apply resets the field to 1.
+# KEDA owns the replica count (ScaledObject below). Do NOT add `replicas` to the StatefulSet.
 apiVersion: v1
 kind: Service
 metadata:
@@ -1279,7 +1288,6 @@ metadata:
   labels:
     app.kubernetes.io/part-of: paper-mcp
 spec:
-  replicas: 0   # KEDA-READY: see the note above this StatefulSet; a later `kubectl apply` resets this to 0
   serviceName: paper-extra
   podManagementPolicy: Parallel
   selector:
@@ -1368,7 +1376,8 @@ spec:
       - name: exportshim
         image: docker.io/library/python:3.12-alpine
         imagePullPolicy: IfNotPresent
-        command: [python, -u, /app/shim.py]
+        # python is PID 1 here and would ignore SIGTERM, so each stop took the full 150 s. preStop drains first.
+        command: [python, -u, -c, "import os,runpy,signal; signal.signal(signal.SIGTERM, lambda *a: os._exit(0)); runpy.run_path('/app/shim.py', run_name='__main__')"]
         env:
         - name: PUBLIC_HOST
           value: paper-mcp.saliltrehan.com
@@ -1397,7 +1406,8 @@ spec:
       - name: guard
         image: docker.io/library/python:3.12-alpine
         imagePullPolicy: IfNotPresent
-        command: [python, -u, /app/guard.py]
+        # python is PID 1 here and would ignore SIGTERM, so each stop took the full 150 s. preStop drains first.
+        command: [python, -u, -c, "import os,runpy,signal; signal.signal(signal.SIGTERM, lambda *a: os._exit(0)); runpy.run_path('/app/guard.py', run_name='__main__')"]
         env:
         - name: TOKEN
           valueFrom:
@@ -1436,3 +1446,35 @@ spec:
         configMap: {name: paper-export-shim}
       - name: hostfix-conf
         configMap: {name: paper-mcp-hostfix}
+---
+# The router decides the number (queue, memory, 60 s quiet). KEDA only applies it.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: paper-extra
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: paper-extra
+  minReplicaCount: 0
+  maxReplicaCount: 2
+  pollingInterval: 3
+  cooldownPeriod: 5   # the router already holds the level for 60 s
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+        scaleDown:
+          stabilizationWindowSeconds: 0
+  triggers:
+  - type: metrics-api
+    metadata:
+      url: http://paper-mcp-metrics.infra.svc:9104/scale
+      valueLocation: replicas
+      targetValue: "1"
+      activationTargetValue: "0"
