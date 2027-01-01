@@ -1,0 +1,35 @@
+[package]
+name = "paper-router"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Router for the Paper MCP stack: sends heavy calls to extra Paper copies, keeps edits ordered per file"
+publish = false
+
+[lib]
+name = "paper_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paper-router"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "rt-multi-thread", "macros", "net", "time", "sync"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
