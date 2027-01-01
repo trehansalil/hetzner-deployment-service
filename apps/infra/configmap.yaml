@@ -50,6 +50,13 @@ data:
             labels:
               service: "pageindex-mcp"
 
+      # Paper MCP shim: queue wait and call times (apps/infra/paper-mcp.yaml)
+      - job_name: "paper-mcp"
+        static_configs:
+          - targets: ["paper-mcp-metrics.infra.svc:9103"]
+            labels:
+              service: "paper-mcp"
+
       # kubelet cAdvisor via apiserver proxy (needs nodes/proxy RBAC: prometheus-cadvisor)
       - job_name: "kubelet-cadvisor"
         scrape_interval: 30s
