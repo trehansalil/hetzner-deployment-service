@@ -53,7 +53,7 @@ data:
       # Paper MCP shim: queue wait and call times (apps/infra/paper-mcp.yaml)
       - job_name: "paper-mcp"
         static_configs:
-          - targets: ["paper-mcp-metrics.infra.svc:9103"]
+          - targets: ["paper-mcp-metrics.infra.svc:9103", "paper-mcp-metrics.infra.svc:9104"]   # shim, router
             labels:
               service: "paper-mcp"
 
