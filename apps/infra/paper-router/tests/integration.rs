@@ -1074,3 +1074,148 @@ async fn dropped_extra_sessions_are_closed() {
     }
     assert!(e.count_verb("DELETE") >= 1, "no DELETE reached the extra");
 }
+
+/// An address with nothing on it, for a copy that does not exist yet.
+async fn free_addr() -> std::net::SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+async fn wait_until(mut ok: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition never became true");
+}
+
+#[tokio::test]
+async fn backlog_moves_to_a_copy_that_appears_later_and_leaves_quietly() {
+    let p = Fake::start("primary").await;
+    p.set_delay("get_screenshot", 400);
+    let addr = free_addr().await;
+    let r = Router::start(&p, &[], Mode::All, |c| {
+        c.extras = vec![format!("http://{addr}")];
+        c.token = "t".into();
+        c.probe_every = Duration::from_millis(50);
+    })
+    .await;
+    let sid = r.init().await;
+    let shot = || r.call(&sid, "get_screenshot", json!({"fileId":"F"}));
+    let late = async {
+        wait_until(|| r.app.demand() == 4).await;
+        let l = TcpListener::bind(addr).await.unwrap();
+        Fake::start_on(l, "extra").await
+    };
+    let t = Instant::now();
+    let (a, b, c, d, e) = tokio::join!(shot(), shot(), shot(), shot(), late);
+    let on_extra = [&a, &b, &c, &d]
+        .iter()
+        .filter(|v| reply_text(v).ends_with(":extra"))
+        .count();
+    assert!(on_extra >= 1, "the backlog stayed on the primary");
+    assert!(
+        t.elapsed() < Duration::from_millis(1600),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(p.calls("get_screenshot").len() + on_extra, 4);
+    assert_eq!(e.calls("get_screenshot").len(), on_extra);
+    assert_eq!(r.app.demand(), 0);
+
+    // the copy is removed: no error reaches the client, and no edit is lost or doubled
+    e.stop();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for f in ["a", "b", "c", "d"] {
+        let v = r.call(&sid, "write_html", json!({"fileId":f})).await;
+        assert_eq!(reply_text(&v), "ok:write_html:primary");
+    }
+    let (a, b) = tokio::join!(shot(), shot());
+    assert_eq!(reply_text(&a), "ok:get_screenshot:primary");
+    assert_eq!(reply_text(&b), "ok:get_screenshot:primary");
+    assert_eq!(p.calls("write_html").len(), 4);
+}
+
+#[tokio::test]
+async fn a_queued_heavy_call_that_is_cancelled_never_runs() {
+    let p = Fake::start("primary").await;
+    p.set_delay("get_screenshot", 300);
+    let r = Router::start(&p, &[], Mode::HeavyOnly, |_| {}).await;
+    let sid = r.init().await;
+    let first = r.call(&sid, "get_screenshot", json!({"fileId":"F"}));
+    let gone = async {
+        wait_until(|| r.app.demand() == 1).await;
+        let body = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"export","arguments":{"fileId":"F"}}});
+        let call = r.post(Some(&sid), body);
+        let _ = tokio::time::timeout(Duration::from_millis(100), call).await;
+    };
+    tokio::join!(first, gone);
+    wait_until(|| r.app.demand() == 0).await;
+    assert_eq!(p.calls("export").len(), 0);
+}
+
+#[tokio::test]
+async fn demand_counts_edits_that_wait_for_a_turn() {
+    let p = Fake::start("primary").await;
+    p.set_delay("write_html", 300);
+    let r = Router::start(&p, &[], Mode::All, |_| {}).await;
+    let sid = r.init().await;
+    let edit = |f: &'static str| r.call(&sid, "write_html", json!({"fileId":f}));
+    let look = async {
+        // two edits of one file count once, the other file once
+        wait_until(|| r.app.demand() == 2).await;
+        r.app.demand()
+    };
+    let (_, _, _, n) = tokio::join!(edit("a"), edit("a"), edit("b"), look);
+    assert_eq!(n, 2);
+    assert_eq!(p.calls("write_html").len(), 3);
+    wait_until(|| r.app.demand() == 0).await;
+}
+
+#[tokio::test]
+async fn scale_endpoint_reports_the_level() {
+    let p = Fake::start("primary").await;
+    p.set_delay("get_screenshot", 1500);
+    let prom = Fake::start("prom").await; // answers nothing useful: memory is unknown
+    let r = Router::start(&p, &[], Mode::All, |c| {
+        c.scale.sustain = Duration::from_millis(200);
+        c.prom_url = Some(prom.url());
+        c.primary_mem_query = Some("up".into());
+    })
+    .await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(r.app.clone().run_metrics(l));
+    let get = |path: &'static str| {
+        let c = client();
+        async move {
+            let req = Request::builder()
+                .uri(format!("http://{addr}{path}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = c.request(req).await.unwrap();
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(b.to_vec()).unwrap()
+        }
+    };
+    let idle: Value = serde_json::from_str(&get("/scale").await).unwrap();
+    assert_eq!(idle, json!({"replicas":0,"demand":0}));
+    let sid = r.init().await;
+    let shot = || r.call(&sid, "get_screenshot", json!({"fileId":"F"}));
+    let look = async {
+        wait_until(|| r.app.desired_replicas() == 1).await;
+        (get("/scale").await, get("/metrics").await)
+    };
+    let (_, _, (scale, metrics)) = tokio::join!(shot(), shot(), look);
+    let v: Value = serde_json::from_str(&scale).unwrap();
+    assert_eq!(v, json!({"replicas":1,"demand":2}));
+    assert!(metrics.contains("paper_router_demand 2"), "{metrics}");
+    assert!(metrics.contains("paper_router_desired_replicas 1"));
+    assert!(metrics.contains("paper_router_waiting{backend=\"queue\"} 1"));
+    assert!(!metrics.contains("paper_router_primary_mem_ratio"));
+}

@@ -29,7 +29,7 @@ pub struct Backend {
     pub healthy: AtomicBool,
     pub running: AtomicUsize,
     pub waiting: AtomicUsize,
-    /// Running plus waiting heavy calls. Used to choose a backend for heavy calls.
+    /// Heavy calls bound to this backend: 0 or 1, its heavy slot.
     pub heavy: AtomicUsize,
     pub sessions: Mutex<HashMap<String, Arc<SessSlot>>>,
 }
@@ -200,6 +200,8 @@ struct Inner {
     g_last_end: Option<Instant>,
     /// Every registered edit.
     any_pending: BTreeSet<u64>,
+    /// Ended edits that only keep their file closed. They are not work in progress.
+    held: BTreeSet<u64>,
     any_last_end: Option<Instant>,
 }
 
@@ -231,6 +233,7 @@ impl Drop for EditGuard {
         let now = Instant::now();
         let mut m = lock(&self.files.inner);
         m.any_pending.remove(&self.seq);
+        m.held.remove(&self.seq);
         m.any_last_end = Some(now);
         if self.lock.global {
             m.g_pending.remove(&self.seq);
@@ -243,6 +246,13 @@ impl Drop for EditGuard {
                 }
             }
         }
+    }
+}
+
+impl EditGuard {
+    /// The edit ended; the registration stays only to keep the file closed.
+    pub fn hold(&self) {
+        lock(&self.files.inner).held.insert(self.seq);
     }
 }
 
@@ -272,6 +282,7 @@ impl Hold {
 
     /// Keep the registration too, for `dur` (quarantine after an unsafe failure).
     pub fn extend(&mut self, edit: EditGuard, dur: Duration) {
+        edit.hold();
         self.edit = Some(edit);
         self.dur = dur;
     }
@@ -325,6 +336,13 @@ impl Files {
 
     pub fn edit_begin(self: &Arc<Self>, fid: &str) -> EditGuard {
         self.register(&Lock::file(fid))
+    }
+
+    /// Distinct files with an edit queued or running. Edits of unknown file count as one.
+    pub fn edit_demand(&self) -> usize {
+        let m = lock(&self.inner);
+        let live = |s: &BTreeSet<u64>| s.iter().any(|x| !m.held.contains(x));
+        m.files.values().filter(|f| live(&f.pending)).count() + usize::from(live(&m.g_pending))
     }
 
     /// Edits registered from now on do not hold back a heavy call that calls this first.
@@ -473,6 +491,27 @@ mod tests {
         let g = LoadGuard::waiting(&b, false);
         drop(g);
         assert_eq!(b.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn demand_counts_files_with_queued_or_running_edits() {
+        let f = Arc::new(Files::default());
+        assert_eq!(f.edit_demand(), 0);
+        let running = f.register(&Lock::file("a"));
+        let turn = f.turn(&Lock::file("a")).await;
+        let queued = f.register(&Lock::file("a")); // waits for its turn
+        let other = f.register(&Lock::file("b"));
+        assert_eq!(f.edit_demand(), 2);
+        let g1 = f.register(&Lock::global());
+        let g2 = f.register(&Lock::global());
+        assert_eq!(f.edit_demand(), 3);
+        drop((g1, g2, other, queued));
+        assert_eq!(f.edit_demand(), 1);
+        // quarantine is not demand
+        let mut hold = Hold::new(Some(turn), Duration::from_secs(1));
+        hold.extend(running, Duration::from_secs(5));
+        assert_eq!(f.edit_demand(), 0);
+        drop(hold);
     }
 
     #[tokio::test(start_paused = true)]

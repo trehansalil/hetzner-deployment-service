@@ -48,7 +48,8 @@ impl Metrics {
         lock(&self.failovers).values().sum()
     }
 
-    pub fn render(&self, backends: &[Arc<Backend>], files: usize) -> String {
+    /// `queued` counts heavy calls that wait in the router and have no backend yet.
+    pub fn render(&self, backends: &[Arc<Backend>], files: usize, queued: usize) -> String {
         let mut o = String::new();
         let _ = writeln!(o, "# TYPE paper_router_calls_total counter");
         for ((g, b), n) in lock(&self.calls).iter() {
@@ -100,6 +101,7 @@ impl Metrics {
                 b.waiting.load(Ordering::Relaxed)
             );
         }
+        let _ = writeln!(o, "paper_router_waiting{{backend=\"queue\"}} {queued}");
         let _ = writeln!(o, "# TYPE paper_router_backend_healthy gauge");
         for b in backends {
             let _ = writeln!(
@@ -140,7 +142,8 @@ mod tests {
             true,
             false,
         ))];
-        let t = m.render(&b, 3);
+        let t = m.render(&b, 3, 2);
+        assert!(t.contains("paper_router_waiting{backend=\"queue\"} 2"));
         assert!(t.contains("paper_router_calls_total{group=\"heavy\",backend=\"extra0\"} 2"));
         assert!(t.contains("le=\"0.5\"} 1"));
         assert!(t.contains("le=\"+Inf\"} 2"));
