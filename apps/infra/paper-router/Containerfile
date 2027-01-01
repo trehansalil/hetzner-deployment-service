@@ -1,0 +1,17 @@
+# Minimal image for the Paper MCP router. The binary is a static musl release build.
+#
+# Rebuild and import (nothing is pushed to a registry):
+#   1. Compile on the worker in a temporary pod (rust:alpine, 3 CPU, 3 GB, emptyDir target):
+#        cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build --release
+#      Copy target/release/paper-router out with `kubectl cp` into this directory as ./paper-router.bin
+#   2. On portfolio:
+#        TAG=0.1.0-$(git rev-parse --short HEAD)
+#        buildah bud -t localhost/paper-router:$TAG -f Containerfile .
+#        buildah push localhost/paper-router:$TAG oci-archive:/tmp/paper-router.tar:localhost/paper-router:$TAG
+#   3. Import and pin on BOTH nodes (worker: scp the tar, ssh with /root/.ssh/docling_node):
+#        k3s ctr -n k8s.io images import /tmp/paper-router.tar
+#        k3s ctr -n k8s.io images label localhost/paper-router:$TAG io.cri-containerd.pinned=pinned
+FROM scratch
+COPY paper-router.bin /paper-router
+USER 65532:65532
+ENTRYPOINT ["/paper-router"]

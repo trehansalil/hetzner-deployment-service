@@ -618,7 +618,7 @@ spec:
           readOnly: true
       - args:
         - --
-        - http://127.0.0.1:8082
+        - http://127.0.0.1:8083   # router (was http://127.0.0.1:8082, the shim). Rollback: set back.
         env:
         - name: EXTERNAL_URL
           value: https://paper-mcp.saliltrehan.com
@@ -725,6 +725,55 @@ spec:
         volumeMounts:
         - mountPath: /etc/nginx/conf.d
           name: hostfix-conf
+      # TRIAL router: MODE=heavy-only. Screenshots and exports may use an extra copy, edits stay
+      # on the local shim. NO probes on purpose: the image is scratch (no shell) and the router listens
+      # on 127.0.0.1, so no probe can work. A crash restarts only this container (kubelet), never Paper.
+      - name: router
+        image: localhost/paper-router:0.1.0-edcf1a1   # built from apps/infra/paper-router, imported and pinned on both nodes
+        imagePullPolicy: Never
+        env:
+        - {name: MODE, value: heavy-only}
+        - {name: LISTEN, value: "127.0.0.1:8083"}
+        - {name: METRICS_LISTEN, value: "0.0.0.0:9104"}   # PLACEHOLDER port: router default
+        - {name: PRIMARY, value: "http://127.0.0.1:8082"}
+        - {name: PRIMARY_AUTH, value: "0"}
+        - name: EXTRAS
+          value: "http://paper-extra-0.paper-extra.infra.svc.cluster.local:8090,http://paper-extra-1.paper-extra.infra.svc.cluster.local:8090"
+        - name: ROUTER_TOKEN
+          valueFrom:
+            secretKeyRef: {name: paper-router-token, key: token}   # created out-of-band, see secret.yaml.example
+        ports:
+        - {name: router-metrics, containerPort: 9104}
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 65532
+      # TRIAL login source: serves the Paper profile as a tar to the extra copies, token required.
+      # Reads the profile volume read-only. Only a Service inside the cluster points at it.
+      - name: loginsource
+        image: docker.io/library/python:3.12-alpine
+        imagePullPolicy: IfNotPresent
+        command: [python, -u, /aux/login_source.py]
+        env:
+        - name: TOKEN
+          valueFrom:
+            secretKeyRef: {name: paper-router-token, key: token}
+        ports:
+        - {name: login, containerPort: 8091}
+        resources:
+          requests: {cpu: 10m, memory: 24Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - {name: aux, mountPath: /aux, readOnly: true}
+        - {name: paper-home, mountPath: /home/paperuser, readOnly: true}
+        - {name: login-tmp, mountPath: /tmp}
       dnsPolicy: ClusterFirst
       restartPolicy: Always
       schedulerName: default-scheduler
@@ -755,6 +804,12 @@ spec:
       - name: data
         persistentVolumeClaim:
           claimName: paper-mcp-auth-data
+      - name: aux
+        configMap:
+          name: paper-router-aux
+      - name: login-tmp
+        emptyDir:
+          sizeLimit: 512Mi
 ---
 apiVersion: v1
 kind: Service
@@ -791,6 +846,28 @@ spec:
     port: 9103
     protocol: TCP
     targetPort: metrics
+  - name: router-metrics
+    port: 9104
+    protocol: TCP
+    targetPort: router-metrics
+  selector:
+    app: paper-mcp-auth
+  type: ClusterIP
+---
+# TRIAL: cluster-internal Service for the login source (no Ingress). The token protects it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: paper-login-source
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  ports:
+  - name: login
+    port: 8091
+    protocol: TCP
+    targetPort: login
   selector:
     app: paper-mcp-auth
   type: ClusterIP
@@ -846,3 +923,516 @@ spec:
   - hosts:
     - paper-mcp.saliltrehan.com
     secretName: paper-mcp-tls
+---
+# ===== Paper MCP router trial (PLACEHOLDERS marked TODO-OTHER-AGENT) =====
+# Helper scripts (guard, ready, fetch_login, login_source) for the extra copies and the
+# login-source sidecar. Copied verbatim from the router branch (paper-mcp-router.yaml);
+# re-copy if that file changes before merge.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paper-router-aux
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+data:
+  guard.py: |
+    # Token-checking reverse proxy 0.0.0.0:8090 -> shim 127.0.0.1:8082, plus drain control.
+    #   guard.py          run the proxy
+    #   guard.py drain    preStop: refuse new calls, wait for running ones, write /drain/done
+    import hmac, http.client, http.server, os, sys, threading, time, urllib.request
+
+    UP = ("127.0.0.1", 8082)
+    HDR = "x-paper-router-token"
+    DRAIN_MAX = float(os.environ.get("DRAIN_MAX_SECONDS", "140"))
+    DONE = "/drain/done"
+    TOKEN = os.environ.get("TOKEN", "")
+
+    if len(sys.argv) > 1 and sys.argv[1] == "drain":
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8092/drain", method="POST")
+            print("drain status", urllib.request.urlopen(req, timeout=DRAIN_MAX + 10).status, flush=True)
+        except Exception as e:
+            print("drain request failed:", type(e).__name__, flush=True)
+        try:
+            open(DONE, "w").close()
+        except OSError:
+            pass
+        sys.exit(0)
+
+    if not TOKEN:
+        sys.exit("guard: TOKEN is empty, refusing to start")
+
+    state = {"draining": False, "inflight": 0}
+    lock = threading.Lock()
+    SKIP = {"connection", "transfer-encoding", "keep-alive", "content-length", "host", HDR}
+
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, extra=None):
+            self.send_response(code)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def proxy(self):
+            got = self.headers.get(HDR, "")
+            if not hmac.compare_digest(got.encode(), TOKEN.encode()):
+                return self.reply(401)
+            with lock:
+                if state["draining"]:
+                    refuse = True
+                else:
+                    refuse = False
+                    state["inflight"] += 1
+            if refuse:
+                return self.reply(503, {"X-Paper-Guard": "draining"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else None
+                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in SKIP}
+                c = http.client.HTTPConnection(*UP, timeout=300)
+                c.request(self.command, self.path, body=body, headers=hdrs)
+                r = c.getresponse()
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in SKIP:
+                        self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    d = r.read1(65536)
+                    if not d:
+                        break
+                    self.wfile.write(d)
+                    self.wfile.flush()
+                c.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:
+                try:
+                    self.reply(502)
+                except Exception:
+                    pass
+            finally:
+                with lock:
+                    state["inflight"] -= 1
+
+        do_GET = do_POST = do_DELETE = proxy
+
+
+    class Control(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            with lock:
+                state["draining"] = True
+            end = time.time() + DRAIN_MAX
+            while time.time() < end:
+                with lock:
+                    if state["inflight"] == 0:
+                        break
+                time.sleep(0.2)
+            try:
+                open(DONE, "w").close()
+            except OSError:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+
+    class Srv(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 128
+
+
+    threading.Thread(target=Srv(("127.0.0.1", 8092), Control).serve_forever, daemon=True).start()
+    print("guard listening :8090", flush=True)
+    Srv(("0.0.0.0", 8090), Proxy).serve_forever()
+  ready.py: |
+    # Readiness: a real Paper call must work (initialize, list_resources, no error), via the shim.
+    import http.client, json, sys
+
+    H = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+
+    def post(body, sid=None, method="POST"):
+        c = http.client.HTTPConnection("127.0.0.1", 8082, timeout=15)
+        h = dict(H)
+        if sid:
+            h["Mcp-Session-Id"] = sid
+        c.request(method, "/mcp", json.dumps(body) if body else None, h)
+        r = c.getresponse()
+        d = r.read().decode("utf-8", "replace")
+        c.close()
+        return r, d
+
+
+    try:
+        r, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ready", "version": "1"}}})
+        sid = r.getheader("Mcp-Session-Id")
+        if r.status != 200 or not sid:
+            sys.exit(1)
+        post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        r, d = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "list_resources", "arguments": {}}}, sid)
+        ok = r.status == 200 and '"result"' in d and '"isError":true' not in d.replace(" ", "")
+        post(None, sid, "DELETE")
+        sys.exit(0 if ok else 1)
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(1)
+  fetch_login.py: |
+    # Init step: fetch the current Paper login profile (tar) from the login source and swap it in.
+    # If anything fails the old login is kept and the step still exits 0.
+    import os, shutil, sys, tarfile, time, urllib.request
+
+    URL = os.environ.get("LOGIN_URL", "")
+    TOKEN = os.environ.get("TOKEN", "")
+    CFG = "/home/paperuser/.config"
+    dst, old, new, tmp = CFG + "/Paper", CFG + "/Paper.old", CFG + "/.Paper.new", CFG + "/.login.tar"
+
+
+    def log(*a):
+        print("fetch-login:", *a, flush=True)
+
+
+    os.makedirs(CFG, exist_ok=True)
+    if not os.path.isdir(dst) and os.path.isdir(old):
+        os.rename(old, dst)
+        log("recovered previous login")
+    got = False
+    for i in range(3):
+        try:
+            req = urllib.request.Request(URL, headers={"x-paper-router-token": TOKEN})
+            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f)
+            got = True
+            break
+        except Exception as e:
+            log("fetch failed:", type(e).__name__)
+            time.sleep(3)
+    if not got:
+        log("keeping existing login" if os.path.isdir(dst) else "no login available")
+        sys.exit(0)
+    try:
+        with tarfile.open(tmp) as t:
+            names = t.getnames()
+            if len(names) < 10 or any(n != "Paper" and not n.startswith("Paper/") or ".." in n.split("/") for n in names):
+                raise ValueError("unexpected archive layout (%d members)" % len(names))
+            shutil.rmtree(new, ignore_errors=True)
+            os.makedirs(new)
+            t.extractall(new, filter="data")
+        if not os.path.isdir(new + "/Paper"):
+            raise ValueError("no Paper directory")
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(dst):
+            os.rename(dst, old)
+        os.rename(new + "/Paper", dst)
+        shutil.rmtree(old, ignore_errors=True)
+        log("login profile installed,", len(names), "members")
+    except Exception as e:
+        log("install failed, keeping existing login:", type(e).__name__, e)
+        if not os.path.isdir(dst) and os.path.isdir(old):
+            os.rename(old, dst)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+  login_source.py: |
+    # Login source: serves a tar of the Paper profile on :8091 (token required). Read-only.
+    import fnmatch, hmac, http.server, os, sys, tarfile, tempfile, threading
+
+    TOKEN = os.environ.get("TOKEN", "")
+    ROOT = "/home/paperuser/.config/Paper"
+    HDR = "x-paper-router-token"
+    EXCLUDE = ["Singleton*", ".org.*", "*Cache", "logs", "Crashpad"]
+    if not TOKEN:
+        sys.exit("login source: TOKEN is empty, refusing to start")
+    slots = threading.Semaphore(2)
+
+
+    def build(path):
+        n = 0
+        with tarfile.open(path, "w") as t:
+            for d, dirs, files in os.walk(ROOT):
+                dirs[:] = [x for x in dirs if not any(fnmatch.fnmatch(x, p) for p in EXCLUDE)]
+                for name in dirs + files:
+                    if name in files and any(fnmatch.fnmatch(name, p) for p in EXCLUDE):
+                        continue
+                    full = os.path.join(d, name)
+                    if os.path.islink(full) or not (os.path.isdir(full) or os.path.isfile(full)):
+                        continue
+                    arc = "Paper/" + os.path.relpath(full, ROOT)
+                    try:
+                        t.add(full, arcname=arc, recursive=False)
+                        n += 1
+                    except (OSError, tarfile.TarError):
+                        pass  # file vanished while copying
+        return n
+
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if not hmac.compare_digest(self.headers.get(HDR, "").encode(), TOKEN.encode()):
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            if self.path != "/profile.tar":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            if not slots.acquire(blocking=False):
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            try:
+                with tempfile.NamedTemporaryFile(dir="/tmp", suffix=".tar") as f:
+                    n = build(f.name)
+                    size = os.path.getsize(f.name)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-tar")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(f.name, "rb") as r:
+                        while True:
+                            b = r.read(65536)
+                            if not b:
+                                break
+                            self.wfile.write(b)
+                    print("served profile:", n, "members,", size, "bytes", flush=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                slots.release()
+
+
+    class S(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+
+    print("login source listening :8091", flush=True)
+    S(("0.0.0.0", 8091), H).serve_forever()
+---
+# Extra Paper copies, 0 to 2 replicas, on the worker. They are reached only by the router.
+# KEDA NOTE: `replicas: 0` below is applied by every run of deploy.yml. If KEDA has scaled this
+# StatefulSet up, the next apply sets it back to 0: running extras drain (grace 150 s) and KEDA
+# starts them again within about 15 s. To stop that before enabling KEDA, remove the `replicas`
+# line from git AND first run: kubectl -n infra apply edit-last-applied statefulset/paper-extra
+# (delete the replicas line there too), else the next apply resets the field to 1.
+apiVersion: v1
+kind: Service
+metadata:
+  name: paper-extra
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: paper-extra
+  ports:
+  - {name: guard, port: 8090, targetPort: 8090}
+---
+# Only the live pod (its router container) may reach the extras.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: paper-extra-ingress
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: paper-extra
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - {key: app, operator: In, values: [paper-mcp-auth]}
+    ports:
+    - {protocol: TCP, port: 8090}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: paper-extra
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  replicas: 0   # KEDA-READY: see the note above this StatefulSet; a later `kubectl apply` resets this to 0
+  serviceName: paper-extra
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: paper-extra
+  volumeClaimTemplates:
+  - metadata:
+      name: home
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 1Gi
+  template:
+    metadata:
+      labels:
+        app: paper-extra
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: portfolio-worker-1
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 150
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+      - name: login-fetch
+        image: docker.io/library/python:3.12-alpine
+        imagePullPolicy: IfNotPresent
+        command: [python, -u, /app/fetch_login.py]
+        env:
+        - name: LOGIN_URL
+          value: http://paper-login-source.infra.svc.cluster.local:8091/profile.tar
+        - name: TOKEN
+          valueFrom:
+            secretKeyRef: {name: paper-router-token, key: token}
+        resources:
+          requests: {cpu: 10m, memory: 24Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - {name: home, mountPath: /home/paperuser}
+        - {name: aux, mountPath: /app, readOnly: true}
+      containers:
+      - name: paper
+        image: localhost/paper-desktop:0.5.16
+        imagePullPolicy: Never
+        env:
+        - name: PAPER_ARGS
+          value: --disable-gpu --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing --disable-dev-shm-usage --js-flags=--max-old-space-size=1200
+        livenessProbe:
+          exec:
+            command: [bash, -c, "exec 3<>/dev/tcp/127.0.0.1/29979 && [ $(( $(date +%s) - $(stat -c %Y /health/ok) )) -lt 100 ]"]
+          initialDelaySeconds: 150
+          periodSeconds: 30
+          failureThreshold: 3
+          timeoutSeconds: 5
+        lifecycle:
+          preStop:
+            exec:
+              command: [bash, -c, "for i in $(seq 1 145); do [ -e /drain/done ] && exit 0; sleep 1; done"]
+        resources:
+          requests: {cpu: 100m, memory: 768Mi}
+          limits: {cpu: '2', memory: 1536Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - {name: home, mountPath: /home/paperuser}
+        - {name: shm, mountPath: /dev/shm}
+        - {name: tmp, mountPath: /tmp}
+        - {name: health, mountPath: /health, readOnly: true}
+        - {name: drain, mountPath: /drain, readOnly: true}
+      - name: hostfix
+        image: nginx:1.27-alpine
+        imagePullPolicy: IfNotPresent
+        resources:
+          requests: {cpu: 5m, memory: 8Mi}
+          limits: {cpu: 100m, memory: 32Mi}
+        volumeMounts:
+        - {name: hostfix-conf, mountPath: /etc/nginx/conf.d}
+      - name: exportshim
+        image: docker.io/library/python:3.12-alpine
+        imagePullPolicy: IfNotPresent
+        command: [python, -u, /app/shim.py]
+        env:
+        - name: PUBLIC_HOST
+          value: paper-mcp.saliltrehan.com
+        - name: S3_ACCESS_KEY
+          valueFrom:
+            secretKeyRef: {name: paper-exports-s3, key: access-key}
+        - name: S3_SECRET_KEY
+          valueFrom:
+            secretKeyRef: {name: paper-exports-s3, key: secret-key}
+        lifecycle:
+          preStop:
+            exec:
+              command: [sh, -c, "for i in $(seq 1 145); do [ -e /drain/done ] && exit 0; sleep 1; done"]
+        resources:
+          requests: {cpu: 10m, memory: 24Mi}
+          limits: {cpu: 200m, memory: 96Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - {name: shim-code, mountPath: /app, readOnly: true}
+        - {name: health, mountPath: /health}
+        - {name: home, mountPath: /home/paperuser, readOnly: true}
+        - {name: drain, mountPath: /drain, readOnly: true}
+      - name: guard
+        image: docker.io/library/python:3.12-alpine
+        imagePullPolicy: IfNotPresent
+        command: [python, -u, /app/guard.py]
+        env:
+        - name: TOKEN
+          valueFrom:
+            secretKeyRef: {name: paper-router-token, key: token}
+        ports:
+        - {name: guard, containerPort: 8090}
+        readinessProbe:
+          exec:
+            command: [python, /app/ready.py]
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 20
+          failureThreshold: 6
+        lifecycle:
+          preStop:
+            exec:
+              command: [python, /app/guard.py, drain]
+        resources:
+          requests: {cpu: 10m, memory: 24Mi}
+          limits: {cpu: 300m, memory: 64Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          runAsUser: 1000
+        volumeMounts:
+        - {name: aux, mountPath: /app, readOnly: true}
+        - {name: drain, mountPath: /drain}
+      volumes:
+      - {name: shm, emptyDir: {medium: Memory, sizeLimit: 192Mi}}
+      - {name: tmp, emptyDir: {}}
+      - {name: health, emptyDir: {sizeLimit: 1Mi}}
+      - {name: drain, emptyDir: {sizeLimit: 1Mi}}
+      - name: aux
+        configMap: {name: paper-router-aux}
+      - name: shim-code
+        configMap: {name: paper-export-shim}
+      - name: hostfix-conf
+        configMap: {name: paper-mcp-hostfix}

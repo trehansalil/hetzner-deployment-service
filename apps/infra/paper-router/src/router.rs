@@ -1,0 +1,1111 @@
+//! The router: passthrough to the primary, heavy calls (and in mode `all`
+//! edits) to extra Paper copies.
+use std::any::Any;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full, LengthLimitError, Limited};
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+};
+use hyper::http::request::Parts;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use tracing::{info, warn};
+
+use crate::config::{parse_url, Config, Mode};
+use crate::metrics::Metrics;
+use crate::proto::{self, Call, Group, Parsed};
+use crate::state::{choose, lock, Backend, Files, Hold, LoadGuard, Lock, SessSlot};
+
+pub type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+pub type Body = BoxBody<Bytes, BoxErr>;
+type HClient = Client<HttpConnector, Body>;
+
+const TOKEN_HEADER: &str = "x-paper-router-token";
+const EXTRA_PATH: &str = "/mcp";
+const SESSION_HEADER: &str = "mcp-session-id";
+const INITS_CAP: usize = 2000;
+
+fn full(b: impl Into<Bytes>) -> Body {
+    Full::new(b.into())
+        .map_err(|never| -> BoxErr { match never {} })
+        .boxed()
+}
+
+fn empty() -> Body {
+    Empty::<Bytes>::new()
+        .map_err(|never| -> BoxErr { match never {} })
+        .boxed()
+}
+
+fn text_resp(status: StatusCode, msg: &str) -> Response<Body> {
+    let mut r = Response::new(full(msg.to_string()));
+    *r.status_mut() = status;
+    r.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    r
+}
+
+fn json_resp(bytes: Vec<u8>) -> Response<Body> {
+    let mut r = Response::new(full(bytes));
+    r.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r
+}
+
+fn is_hop(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "proxy-connection"
+    )
+}
+
+/// Header names listed in the Connection header. They are hop by hop too.
+fn conn_tokens(h: &HeaderMap) -> Vec<String> {
+    h.get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Why a call on an extra failed. `safe` means the tool call certainly did not run there.
+#[derive(Debug, Clone, Copy)]
+pub struct Fail {
+    pub safe: bool,
+    pub reason: &'static str,
+}
+
+struct ExtraReply {
+    status: StatusCode,
+    ctype: String,
+    body: Vec<u8>,
+}
+
+pub struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn new(c: &Arc<AtomicUsize>) -> ActiveGuard {
+        c.fetch_add(1, Ordering::SeqCst);
+        ActiveGuard(c.clone())
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type Keep = Box<dyn Any + Send + Sync>;
+
+fn keep<T: Any + Send + Sync>(t: T) -> Keep {
+    Box::new(t)
+}
+
+/// Response body that keeps guards (counters, the active-call mark) until the client has
+/// read it or gone away.
+struct Held {
+    inner: Body,
+    _keep: Vec<Keep>,
+}
+
+impl hyper::body::Body for Held {
+    type Data = Bytes;
+    type Error = BoxErr;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxErr>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn with_keep(resp: Response<Body>, k: Vec<Keep>) -> Response<Body> {
+    let (p, body) = resp.into_parts();
+    Response::from_parts(
+        p,
+        Held {
+            inner: body,
+            _keep: k,
+        }
+        .boxed(),
+    )
+}
+
+/// Body fed by a task that reads the backend reply.
+struct PumpBody(mpsc::Receiver<Result<Frame<Bytes>, BoxErr>>);
+
+impl hyper::body::Body for PumpBody {
+    type Data = Bytes;
+    type Error = BoxErr;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxErr>>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// One edit: what it excludes, and the call itself if it is a plain one that may run on an extra.
+struct EditJob {
+    lock: Lock,
+    call: Option<Call>,
+    sid: String,
+}
+
+pub struct App {
+    pub cfg: Config,
+    client: HClient,
+    pub backends: Vec<Arc<Backend>>,
+    pub files: Arc<Files>,
+    pub metrics: Metrics,
+    inits: Mutex<HashMap<String, (Value, Instant)>>,
+    active: Arc<AtomicUsize>,
+    ids: AtomicU64,
+    rng: AtomicU64,
+    /// Makes choosing a backend and counting the call one step.
+    pick_lock: Mutex<()>,
+}
+
+impl App {
+    pub fn new(cfg: Config) -> Arc<App> {
+        let mut backends = Vec::new();
+        let (h, p) = parse_url(&cfg.primary).unwrap_or(("127.0.0.1".into(), 8082));
+        backends.push(Arc::new(Backend::new(
+            "primary".into(),
+            h,
+            p,
+            true,
+            cfg.primary_auth,
+        )));
+        for (i, e) in cfg.extras.iter().enumerate() {
+            let (h, p) = parse_url(e).unwrap_or(("127.0.0.1".into(), 1));
+            backends.push(Arc::new(Backend::new(
+                format!("extra{i}"),
+                h,
+                p,
+                false,
+                true,
+            )));
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
+        let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        Arc::new(App {
+            cfg,
+            client,
+            backends,
+            files: Arc::new(Files::default()),
+            metrics: Metrics::default(),
+            inits: Mutex::new(HashMap::new()),
+            active: Arc::new(AtomicUsize::new(0)),
+            // Below 2^53 so a JavaScript backend keeps every digit.
+            ids: AtomicU64::new(secs * 1_000_000),
+            rng: AtomicU64::new(secs | 1),
+            pick_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn active_calls(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn next_id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn rand(&self) -> u64 {
+        let mut x = self.rng.load(Ordering::Relaxed);
+        loop {
+            let mut n = x;
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            match self
+                .rng
+                .compare_exchange_weak(x, n, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return n,
+                Err(c) => x = c,
+            }
+        }
+    }
+
+    fn pick(&self, heavy: bool, random_ties: bool) -> usize {
+        let loads: Vec<usize> = self
+            .backends
+            .iter()
+            .map(|b| {
+                if heavy {
+                    b.heavy.load(Ordering::Relaxed)
+                } else {
+                    b.running.load(Ordering::Relaxed) + b.waiting.load(Ordering::Relaxed)
+                }
+            })
+            .collect();
+        let healthy: Vec<bool> = self.backends.iter().map(|b| b.is_healthy()).collect();
+        choose(&loads, &healthy, self.rand(), random_ties)
+    }
+
+    /// Choose a backend and count the call as waiting there, in one step.
+    fn pick_guard(&self, heavy: bool, random_ties: bool) -> (Arc<Backend>, LoadGuard) {
+        let _g = lock(&self.pick_lock);
+        let b = self.backends[self.pick(heavy, random_ties)].clone();
+        let lg = LoadGuard::waiting(&b, heavy);
+        (b, lg)
+    }
+
+    // ---------- serving ----------
+
+    /// Accept until `shutdown` resolves, then wait for running tool calls.
+    pub async fn run(self: &Arc<Self>, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                acc = listener.accept() => {
+                    let Ok((stream, _)) = acc else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let app = self.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req| app.clone().handle(req));
+                        let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                    });
+                }
+            }
+        }
+        drop(listener);
+        info!("shutting down, running calls: {}", self.active_calls());
+        let deadline = Instant::now() + self.cfg.drain_max;
+        while self.active_calls() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        info!("stopped, calls still running: {}", self.active_calls());
+    }
+
+    pub async fn run_metrics(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let app = self.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let text = app.metrics.render(&app.backends, app.files.len());
+                    async move { Ok::<_, Infallible>(Response::new(full(text))) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    }
+
+    /// Health probes for the extras and eviction of idle state.
+    pub fn spawn_background(self: &Arc<Self>) {
+        for b in self.backends.iter().skip(1) {
+            let app = self.clone();
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    let ok = app.probe(&b).await;
+                    app.set_health(&b, ok);
+                    tokio::time::sleep(app.cfg.probe_every).await;
+                }
+            });
+        }
+        let app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                app.evict();
+            }
+        });
+    }
+
+    pub fn evict(self: &Arc<Self>) {
+        self.files.evict(Duration::from_secs(60));
+        for b in self.backends.iter().skip(1) {
+            let gone = b.evict_sessions(Duration::from_secs(3600));
+            self.close_sessions(b, gone);
+        }
+        let mut m = lock(&self.inits);
+        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(6 * 3600));
+        if m.len() > INITS_CAP {
+            let mut ages: Vec<(String, Instant)> =
+                m.iter().map(|(k, v)| (k.clone(), v.1)).collect();
+            ages.sort_by_key(|a| a.1);
+            for (k, _) in ages.into_iter().take(m.len() - INITS_CAP) {
+                m.remove(&k);
+            }
+        }
+    }
+
+    /// Log only when the state changes. An extra that is absent stays quiet.
+    pub fn set_health(self: &Arc<Self>, b: &Arc<Backend>, ok: bool) {
+        let was = b.healthy.swap(ok, Ordering::Relaxed);
+        if was != ok {
+            if ok {
+                info!("backend {} is healthy", b.name);
+            } else {
+                warn!("backend {} is unhealthy", b.name);
+                let gone = b.clear_sessions();
+                self.close_sessions(b, gone);
+            }
+        }
+    }
+
+    // ---------- plumbing ----------
+
+    fn build_request(
+        &self,
+        b: &Backend,
+        method: Method,
+        pq: &str,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Request<Body> {
+        let mut req = Request::new(body);
+        *req.method_mut() = method;
+        *req.uri_mut() = format!("http://{}{}", b.authority(), pq)
+            .parse::<Uri>()
+            .unwrap_or_else(|_| Uri::from_static("/"));
+        let named = conn_tokens(headers);
+        let h = req.headers_mut();
+        for (k, v) in headers {
+            if is_hop(k)
+                || named.iter().any(|n| n == k.as_str())
+                || *k == HOST
+                || *k == CONTENT_LENGTH
+                || k.as_str() == TOKEN_HEADER
+            {
+                continue;
+            }
+            h.append(k.clone(), v.clone());
+        }
+        if let Ok(v) = HeaderValue::from_str(&b.authority()) {
+            h.insert(HOST, v);
+        }
+        if b.auth {
+            if let Ok(mut v) = HeaderValue::from_str(&self.cfg.token) {
+                v.set_sensitive(true);
+                h.insert(HeaderName::from_static(TOKEN_HEADER), v);
+            }
+        }
+        req
+    }
+
+    fn wrap_response(resp: Response<Incoming>) -> Response<Body> {
+        let (mut parts, body) = resp.into_parts();
+        let named = conn_tokens(&parts.headers);
+        let drop: Vec<HeaderName> = parts
+            .headers
+            .keys()
+            .filter(|k| is_hop(k) || named.iter().any(|n| n == k.as_str()))
+            .cloned()
+            .collect();
+        for k in drop {
+            parts.headers.remove(k);
+        }
+        Response::from_parts(parts, body.map_err(|e| -> BoxErr { Box::new(e) }).boxed())
+    }
+
+    async fn passthrough(
+        &self,
+        b: &Backend,
+        method: Method,
+        pq: &str,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Response<Body> {
+        let req = self.build_request(b, method, pq, headers, body);
+        match self.client.request(req).await {
+            Ok(r) => Self::wrap_response(r),
+            Err(e) => {
+                warn!("primary request failed: {e}");
+                text_resp(StatusCode::BAD_GATEWAY, "paper-router: primary unreachable")
+            }
+        }
+    }
+
+    pub async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+    ) -> Result<Response<Body>, Infallible> {
+        let (parts, body) = req.into_parts();
+        let pq = parts
+            .uri
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "/".into());
+        let sid = parts
+            .headers
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let primary = self.backends[0].clone();
+
+        if parts.method != Method::POST {
+            if parts.method == Method::DELETE {
+                if let Some(s) = &sid {
+                    self.forget_session(s);
+                }
+            }
+            let body = body.map_err(|e| -> BoxErr { Box::new(e) }).boxed();
+            self.metrics.call("other", "primary");
+            return Ok(self
+                .passthrough(&primary, parts.method.clone(), &pq, &parts.headers, body)
+                .await);
+        }
+
+        let bytes = match Limited::new(body, self.cfg.max_body).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                return Ok(text_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "paper-router: body too large",
+                ));
+            }
+            Err(_) => {
+                return Ok(text_resp(
+                    StatusCode::BAD_REQUEST,
+                    "paper-router: could not read body",
+                ))
+            }
+        };
+
+        Ok(match proto::parse(&bytes) {
+            Parsed::ToolCall(call) if sid.is_some() => {
+                self.tool_call(parts, pq, bytes, call, sid.unwrap_or_default())
+                    .await
+            }
+            Parsed::Guarded(lock) => {
+                let job = EditJob {
+                    lock,
+                    call: None,
+                    sid: sid.unwrap_or_default(),
+                };
+                let active = ActiveGuard::new(&self.active);
+                self.edit(parts, pq, bytes, job, Instant::now(), active)
+                    .await
+            }
+            Parsed::Initialize => {
+                let resp = self
+                    .passthrough(
+                        &primary,
+                        Method::POST,
+                        &pq,
+                        &parts.headers,
+                        full(bytes.clone()),
+                    )
+                    .await;
+                if let Some(s) = resp
+                    .headers()
+                    .get(SESSION_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Some(p) = proto::params_of(&bytes) {
+                        lock(&self.inits).insert(s.to_string(), (p, Instant::now()));
+                    }
+                }
+                self.metrics.call("other", "primary");
+                resp
+            }
+            _ => {
+                self.metrics.call("other", "primary");
+                self.passthrough(&primary, Method::POST, &pq, &parts.headers, full(bytes))
+                    .await
+            }
+        })
+    }
+
+    fn forget_session(self: &Arc<Self>, sid: &str) {
+        lock(&self.inits).remove(sid);
+        for b in self.backends.iter().skip(1) {
+            let slot = lock(&b.sessions).remove(sid);
+            if let Some(slot) = slot {
+                self.close_sessions(b, vec![slot]);
+            }
+        }
+    }
+
+    /// Send DELETE for sessions that were dropped, so the extra does not keep them.
+    fn close_sessions(self: &Arc<Self>, b: &Arc<Backend>, slots: Vec<Arc<SessSlot>>) {
+        for slot in slots {
+            let app = self.clone();
+            let b = b.clone();
+            tokio::spawn(async move {
+                let xs = slot.sid.lock().await.clone();
+                if let Some(xs) = xs {
+                    let mut h = HeaderMap::new();
+                    if let Ok(v) = HeaderValue::from_str(&xs) {
+                        h.insert(HeaderName::from_static(SESSION_HEADER), v);
+                    }
+                    let req = app.build_request(&b, Method::DELETE, EXTRA_PATH, &h, empty());
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), app.client.request(req)).await;
+                }
+            });
+        }
+    }
+
+    // ---------- tool calls ----------
+
+    async fn tool_call(
+        self: Arc<Self>,
+        parts: Parts,
+        pq: String,
+        bytes: Bytes,
+        call: Call,
+        sid: String,
+    ) -> Response<Body> {
+        let group = proto::tool_group(&call.name);
+        let active = ActiveGuard::new(&self.active);
+        let t0 = Instant::now();
+        let all = self.cfg.mode == Mode::All;
+        let settle = self.cfg.settle;
+        // Edits registered after this point do not hold this call back.
+        let cutoff = self.files.mark();
+
+        match group {
+            Group::Edit => {
+                let lock = match &call.file_id {
+                    Some(f) => Lock::file(f),
+                    None => Lock::global(),
+                };
+                let job = EditJob {
+                    lock,
+                    call: Some(call),
+                    sid,
+                };
+                self.edit(parts, pq, bytes, job, t0, active).await
+            }
+            Group::Read => {
+                if all {
+                    if let Some(f) = &call.file_id {
+                        self.files
+                            .gate_from(Some(f), cutoff, settle, self.cfg.gate_max)
+                            .await;
+                    }
+                }
+                let lg = LoadGuard::waiting(&self.backends[0], false);
+                self.primary_stream(&parts, &pq, bytes, group, t0, active, lg)
+                    .await
+            }
+            Group::Heavy => {
+                let (b, lg) = self.pick_guard(true, false);
+                if b.is_primary {
+                    if all {
+                        if let Some(f) = &call.file_id {
+                            self.files
+                                .gate_from(Some(f), cutoff, settle, self.cfg.gate_max)
+                                .await;
+                        }
+                    }
+                    return self
+                        .primary_stream(&parts, &pq, bytes, group, t0, active, lg)
+                        .await;
+                }
+                let (tx, rx) = oneshot::channel();
+                let app = self.clone();
+                tokio::spawn(async move {
+                    let mut lg = lg;
+                    let gated = app
+                        .files
+                        .gate_from(call.file_id.as_deref(), cutoff, settle, app.cfg.gate_max)
+                        .await;
+                    app.metrics.waited("heavy", t0.elapsed().as_secs_f64());
+                    if gated {
+                        lg.start();
+                        match app.call_extra(&b, &sid, &call, &bytes).await {
+                            Ok(r) => {
+                                app.metrics.call("heavy", &b.name);
+                                // The reply body keeps the call counted until it is written.
+                                let resp = with_keep(app.extra_response(r), vec![keep(active)]);
+                                let _ = tx.send(resp);
+                                return;
+                            }
+                            Err(f) => {
+                                app.extra_failed(&b, f);
+                            }
+                        }
+                    } else {
+                        app.metrics.failover("gate");
+                    }
+                    drop(lg);
+
+                    let lg = LoadGuard::waiting(&app.backends[0], true);
+                    let resp = app
+                        .primary_stream(&parts, &pq, bytes, group, t0, active, lg)
+                        .await;
+                    let _ = tx.send(resp);
+                });
+                rx.await.unwrap_or_else(|_| {
+                    text_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "paper-router: call task ended",
+                    )
+                })
+            }
+        }
+    }
+
+    /// Run an edit, or a body that may hold one. It is registered at once, so heavy calls
+    /// that arrive later wait for it, also while it queues for its turn. The task owns the
+    /// registration and the turn, so a client that goes away cannot end them early.
+    async fn edit(
+        self: Arc<Self>,
+        parts: Parts,
+        pq: String,
+        bytes: Bytes,
+        job: EditJob,
+        t0: Instant,
+        active: ActiveGuard,
+    ) -> Response<Body> {
+        let eg = self.files.register(&job.lock);
+        let (tx, rx) = oneshot::channel();
+        let app = self.clone();
+        tokio::spawn(async move {
+            app.edit_task(parts, pq, bytes, job, t0, active, eg, tx)
+                .await
+        });
+        rx.await.unwrap_or_else(|_| {
+            text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "paper-router: edit task ended",
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edit_task(
+        self: Arc<Self>,
+        parts: Parts,
+        pq: String,
+        bytes: Bytes,
+        job: EditJob,
+        t0: Instant,
+        active: ActiveGuard,
+        eg: crate::state::EditGuard,
+        tx: oneshot::Sender<Response<Body>>,
+    ) {
+        let all = self.cfg.mode == Mode::All;
+        let turn = if all {
+            match tokio::time::timeout(self.cfg.edit_wait, self.files.turn(&job.lock)).await {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    self.metrics.failover("busy");
+                    let msg = "paper-router: another edit on this file is still running or is being held after a failure; nothing was sent, try again later";
+                    let resp = match &job.call {
+                        Some(c) => json_resp(proto::error_result(&c.id, msg)),
+                        None => text_resp(StatusCode::SERVICE_UNAVAILABLE, msg),
+                    };
+                    let _ = tx.send(with_keep(resp, vec![keep(active)]));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // Released after the settle time, also if this task panics.
+        let mut hold = Hold::new(turn, if all { self.cfg.settle } else { Duration::ZERO });
+        self.metrics.waited("edit", t0.elapsed().as_secs_f64());
+
+        // Only a plain edit of a named file may leave the primary.
+        let routable = all && job.lock.files.len() == 1 && !job.lock.global && job.call.is_some();
+        let (b, mut lg) = if routable {
+            self.pick_guard(false, true)
+        } else {
+            (
+                self.backends[0].clone(),
+                LoadGuard::waiting(&self.backends[0], false),
+            )
+        };
+        lg.start();
+        let mut used = b.name.clone();
+        let mut early: Option<Response<Body>> = None;
+        let mut via_primary = b.is_primary;
+        let mut quarantine = false;
+        if let (false, Some(call)) = (b.is_primary, &job.call) {
+            match self.call_extra(&b, &job.sid, call, &bytes).await {
+                Ok(r) => early = Some(self.extra_response(r)),
+                Err(f) => {
+                    self.extra_failed(&b, f);
+                    if f.safe {
+                        used = "primary".into();
+                        via_primary = true;
+                    } else {
+                        // The edit may have run. Never repeat it, and keep the file closed
+                        // for a while, because the backend may still be working.
+                        quarantine = true;
+                        early = Some(json_resp(proto::error_result(&call.id, "paper-router: the backend failed while running this edit; it may or may not have been applied, read the file before retrying")));
+                    }
+                }
+            }
+        }
+        debug_assert!(early.is_some() || via_primary);
+        self.metrics.call(Group::Edit.as_str(), &used);
+        if let Some(resp) = early {
+            let _ = tx.send(with_keep(resp, vec![keep(active)]));
+        } else {
+            self.primary_pump(&parts, &pq, bytes, tx, active).await;
+        }
+        drop(lg);
+        if quarantine {
+            warn!(
+                "holding the file turn for {:?} after an unsafe failure on {}",
+                self.cfg.quarantine, b.name
+            );
+            hold.extend(eg, self.cfg.quarantine);
+        } else {
+            drop(eg);
+        }
+    }
+
+    fn extra_failed(self: &Arc<Self>, b: &Arc<Backend>, f: Fail) {
+        warn!(
+            "call failed on {}: {} (safe to retry: {})",
+            b.name, f.reason, f.safe
+        );
+        self.metrics.failover(f.reason);
+        self.set_health(b, false);
+    }
+
+    fn extra_response(&self, r: ExtraReply) -> Response<Body> {
+        let mut resp = Response::new(full(r.body));
+        *resp.status_mut() = r.status;
+        if let Ok(v) = HeaderValue::from_str(&r.ctype) {
+            resp.headers_mut().insert(CONTENT_TYPE, v);
+        }
+        resp
+    }
+
+    /// Run on the primary and stream the reply. Counters end when the body ends or is dropped.
+    #[allow(clippy::too_many_arguments)]
+    async fn primary_stream(
+        &self,
+        parts: &Parts,
+        pq: &str,
+        bytes: Bytes,
+        group: Group,
+        t0: Instant,
+        active: ActiveGuard,
+        mut lg: LoadGuard,
+    ) -> Response<Body> {
+        let b = self.backends[0].clone();
+        lg.start();
+        self.metrics
+            .waited(group.as_str(), t0.elapsed().as_secs_f64());
+        self.metrics.call(group.as_str(), "primary");
+        let req = self.build_request(&b, Method::POST, pq, &parts.headers, full(bytes));
+        match self.client.request(req).await {
+            Ok(r) => with_keep(Self::wrap_response(r), vec![keep(lg), keep(active)]),
+            Err(e) => {
+                warn!("primary request failed: {e}");
+                text_resp(StatusCode::BAD_GATEWAY, "paper-router: primary unreachable")
+            }
+        }
+    }
+
+    /// Run on the primary and stream the reply, and keep reading it until the backend is
+    /// done even if the client went away. The caller holds the turn until this returns.
+    async fn primary_pump(
+        &self,
+        parts: &Parts,
+        pq: &str,
+        bytes: Bytes,
+        tx: oneshot::Sender<Response<Body>>,
+        active: ActiveGuard,
+    ) {
+        let b = self.backends[0].clone();
+        let req = self.build_request(&b, Method::POST, pq, &parts.headers, full(bytes));
+        match self.client.request(req).await {
+            Ok(r) => {
+                let (p, mut body) = Self::wrap_response(r).into_parts();
+                let (ctx, crx) = mpsc::channel(16);
+                let resp = Response::from_parts(
+                    p,
+                    Held {
+                        inner: PumpBody(crx).boxed(),
+                        _keep: vec![keep(active)],
+                    }
+                    .boxed(),
+                );
+                let _ = tx.send(resp);
+                let mut open = true;
+                while let Some(fr) = body.frame().await {
+                    let broke = fr.is_err();
+                    if open {
+                        let sent = tokio::time::timeout(Duration::from_secs(5), ctx.send(fr));
+                        if !matches!(sent.await, Ok(Ok(()))) {
+                            open = false;
+                        }
+                    }
+                    if broke {
+                        warn!("primary reply broke off");
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("primary request failed: {e}");
+                let resp = text_resp(StatusCode::BAD_GATEWAY, "paper-router: primary unreachable");
+                let _ = tx.send(with_keep(resp, vec![keep(active)]));
+            }
+        }
+    }
+
+    // ---------- extras ----------
+
+    async fn post_extra(
+        &self,
+        b: &Backend,
+        body: Vec<u8>,
+        sid: Option<&str>,
+    ) -> Result<Response<Incoming>, Fail> {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(s) = sid {
+            if let Ok(v) = HeaderValue::from_str(s) {
+                h.insert(HeaderName::from_static(SESSION_HEADER), v);
+            }
+        }
+        let req = self.build_request(b, Method::POST, EXTRA_PATH, &h, full(body));
+        self.client.request(req).await.map_err(|e| {
+            if e.is_connect() {
+                Fail {
+                    safe: true,
+                    reason: "connect",
+                }
+            } else {
+                Fail {
+                    safe: false,
+                    reason: "io",
+                }
+            }
+        })
+    }
+
+    fn init_params(&self, key: &str) -> Value {
+        lock(&self.inits).get(key).map(|(p, _)| p.clone()).unwrap_or_else(|| {
+            json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"paper-router","version":"0.1"}})
+        })
+    }
+
+    async fn ensure_session(&self, b: &Backend, key: &str) -> Result<String, Fail> {
+        let slot = b.slot(key);
+        let mut g = slot.sid.lock().await;
+        if let Some(s) = &*g {
+            return Ok(s.clone());
+        }
+        // Nothing of the client's call was sent yet, so any failure here is safe.
+        let safe = |reason| Fail { safe: true, reason };
+        let init = json!({"jsonrpc":"2.0","id":self.next_id(),"method":"initialize","params":self.init_params(key)});
+        let resp = self
+            .post_extra(b, init.to_string().into_bytes(), None)
+            .await
+            .map_err(|f| safe(f.reason))?;
+        let status = resp.status();
+        let sid = resp
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let _ = resp.into_body().collect().await;
+        let sid = match (status.is_success(), sid) {
+            (true, Some(s)) => s,
+            _ => return Err(safe("init")),
+        };
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let r = self
+            .post_extra(b, note.to_string().into_bytes(), Some(&sid))
+            .await
+            .map_err(|f| safe(f.reason))?;
+        let _ = r.into_body().collect().await;
+        *g = Some(sid.clone());
+        Ok(sid)
+    }
+
+    async fn drop_session(&self, b: &Backend, key: &str) {
+        let slot = b.slot(key);
+        *slot.sid.lock().await = None;
+    }
+
+    /// Run one tool call on an extra, with its own session and request id.
+    async fn call_extra(
+        &self,
+        b: &Backend,
+        key: &str,
+        call: &Call,
+        body: &[u8],
+    ) -> Result<ExtraReply, Fail> {
+        match tokio::time::timeout(
+            self.cfg.extra_timeout,
+            self.call_extra_inner(b, key, call, body),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(Fail {
+                safe: false,
+                reason: "timeout",
+            }),
+        }
+    }
+
+    async fn call_extra_inner(
+        &self,
+        b: &Backend,
+        key: &str,
+        call: &Call,
+        body: &[u8],
+    ) -> Result<ExtraReply, Fail> {
+        let mut msg: Value = serde_json::from_slice(body).map_err(|_| Fail {
+            safe: true,
+            reason: "body",
+        })?;
+        for attempt in 0..2 {
+            let sid = self.ensure_session(b, key).await?;
+            let my_id = self.next_id();
+            msg["id"] = json!(my_id);
+            let resp = self
+                .post_extra(b, msg.to_string().into_bytes(), Some(&sid))
+                .await?;
+            let status = resp.status();
+            let draining = resp
+                .headers()
+                .get("x-paper-guard")
+                .is_some_and(|v| v == "draining");
+            if draining {
+                return Err(Fail {
+                    safe: true,
+                    reason: "draining",
+                });
+            }
+            if matches!(status.as_u16(), 400 | 404) {
+                let _ = resp.into_body().collect().await;
+                self.drop_session(b, key).await;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(Fail {
+                    safe: true,
+                    reason: "session",
+                });
+            }
+            if matches!(status.as_u16(), 401 | 403) {
+                return Err(Fail {
+                    safe: true,
+                    reason: "auth",
+                });
+            }
+            if status.is_server_error() {
+                return Err(Fail {
+                    safe: false,
+                    reason: "5xx",
+                });
+            }
+            let ctype = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|_| Fail {
+                    safe: false,
+                    reason: "io",
+                })?
+                .to_bytes();
+            let sse = proto::is_sse(&ctype);
+            if let Some(v) = proto::find_response(&raw, sse) {
+                if proto::is_error_result(&v) && proto::dead_text(&raw) {
+                    return Err(Fail {
+                        safe: false,
+                        reason: "dead",
+                    });
+                }
+            }
+            let out = proto::rewrite_id(&raw, sse, &json!(my_id), &call.id);
+            return Ok(ExtraReply {
+                status,
+                ctype,
+                body: out,
+            });
+        }
+        Err(Fail {
+            safe: true,
+            reason: "session",
+        })
+    }
+
+    /// Cheap real Paper call: list_resources.
+    async fn probe(&self, b: &Backend) -> bool {
+        let call = Call {
+            id: json!(0),
+            name: "list_resources".into(),
+            file_id: None,
+        };
+        let body = json!({"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"list_resources","arguments":{}}});
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.call_extra_inner(b, "__probe__", &call, body.to_string().as_bytes()),
+        )
+        .await;
+        match r {
+            Ok(Ok(rep)) if rep.status.is_success() => {
+                proto::find_response(&rep.body, proto::is_sse(&rep.ctype))
+                    .is_some_and(|v| !proto::is_error_result(&v))
+            }
+            _ => false,
+        }
+    }
+}
