@@ -1219,3 +1219,17 @@ async fn scale_endpoint_reports_the_level() {
     assert!(metrics.contains("paper_router_waiting{backend=\"queue\"} 1"));
     assert!(!metrics.contains("paper_router_primary_mem_ratio"));
 }
+
+#[tokio::test]
+async fn edits_are_not_demand_in_heavy_only_mode() {
+    let p = Fake::start("primary").await;
+    p.set_delay("write_html", 300);
+    let r = Router::start(&p, &[], Mode::HeavyOnly, |_| {}).await;
+    let sid = r.init().await;
+    let look = async {
+        wait_until(|| p.calls("write_html").len() == 1).await;
+        r.app.demand()
+    };
+    let (_, n) = tokio::join!(r.call(&sid, "write_html", json!({"fileId":"a"})), look);
+    assert_eq!(n, 0);
+}

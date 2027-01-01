@@ -200,6 +200,8 @@ struct Inner {
     g_last_end: Option<Instant>,
     /// Every registered edit.
     any_pending: BTreeSet<u64>,
+    /// Edits of more than one file. They run on the primary as one call.
+    batches: BTreeSet<u64>,
     /// Ended edits that only keep their file closed. They are not work in progress.
     held: BTreeSet<u64>,
     any_last_end: Option<Instant>,
@@ -234,6 +236,7 @@ impl Drop for EditGuard {
         let mut m = lock(&self.files.inner);
         m.any_pending.remove(&self.seq);
         m.held.remove(&self.seq);
+        m.batches.remove(&self.seq);
         m.any_last_end = Some(now);
         if self.lock.global {
             m.g_pending.remove(&self.seq);
@@ -315,6 +318,9 @@ impl Files {
         if lk.global {
             m.g_pending.insert(seq);
         } else {
+            if lk.files.len() > 1 {
+                m.batches.insert(seq);
+            }
             for f in &lk.files {
                 m.files
                     .entry(f.clone())
@@ -338,11 +344,18 @@ impl Files {
         self.register(&Lock::file(fid))
     }
 
-    /// Distinct files with an edit queued or running. Edits of unknown file count as one.
+    /// Distinct files with a one-file edit queued or running, plus one for each edit of
+    /// several files. Edits of unknown file count as one together.
     pub fn edit_demand(&self) -> usize {
         let m = lock(&self.inner);
-        let live = |s: &BTreeSet<u64>| s.iter().any(|x| !m.held.contains(x));
-        m.files.values().filter(|f| live(&f.pending)).count() + usize::from(live(&m.g_pending))
+        let live = |x: &u64| !m.held.contains(x);
+        let files = m
+            .files
+            .values()
+            .filter(|f| f.pending.iter().any(|x| live(x) && !m.batches.contains(x)))
+            .count();
+        let batches = m.batches.iter().filter(|x| live(x)).count();
+        files + batches + usize::from(m.g_pending.iter().any(live))
     }
 
     /// Edits registered from now on do not hold back a heavy call that calls this first.
@@ -512,6 +525,24 @@ mod tests {
         hold.extend(running, Duration::from_secs(5));
         assert_eq!(f.edit_demand(), 0);
         drop(hold);
+    }
+
+    #[test]
+    fn a_batch_of_several_files_is_one_unit_of_demand() {
+        let f = Arc::new(Files::default());
+        let lk = Lock {
+            files: ["a", "b", "c"].map(String::from).into(),
+            global: false,
+        };
+        let first = f.register(&lk);
+        assert_eq!(f.edit_demand(), 1);
+        let second = f.register(&lk);
+        let single = f.register(&Lock::file("a"));
+        assert_eq!(f.edit_demand(), 3);
+        drop((first, second));
+        assert_eq!(f.edit_demand(), 1);
+        drop(single);
+        assert_eq!(f.edit_demand(), 0);
     }
 
     #[tokio::test(start_paused = true)]

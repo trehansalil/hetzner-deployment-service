@@ -169,6 +169,21 @@ impl Config {
         {
             return Err("PROM_URL must look like http://host:port".into());
         }
+        if self.scale.wake1 == 0 {
+            return Err("SCALE_WAKE1 must be above 0".into());
+        }
+        if self.scale.wake2 < self.scale.wake1 {
+            return Err("SCALE_WAKE2 must not be below SCALE_WAKE1".into());
+        }
+        for (name, ratio) in [
+            ("SCALE_PRIMARY_MEM_PCT", self.scale.primary_mem),
+            ("SCALE_WORKER_MEM_PCT", self.scale.worker_mem),
+        ] {
+            // Not a number is in no range.
+            if !(0.0..=1.0).contains(&ratio) {
+                return Err(format!("{name} must be from 0 to 100"));
+            }
+        }
         if self.mem_poll.is_zero() {
             return Err("MEM_POLL_SECS must be above 0".into());
         }
@@ -208,6 +223,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_settings_are_checked() {
+        let with = |f: fn(&mut ScaleCfg)| {
+            let mut c = Config::for_test("http://h:1", &[], Mode::All);
+            f(&mut c.scale);
+            c.validate()
+        };
+        assert!(with(|_| {}).is_ok());
+        assert!(with(|s| s.wake1 = 0).is_err());
+        assert!(with(|s| s.wake2 = 1).is_err());
+        assert!(with(|s| s.wake2 = s.wake1).is_ok());
+        assert!(with(|s| s.primary_mem = f64::NAN).is_err());
+        assert!(with(|s| s.worker_mem = f64::INFINITY).is_err());
+        assert!(with(|s| s.primary_mem = -0.01).is_err());
+        assert!(with(|s| s.worker_mem = 1.01).is_err());
+        assert!(with(|s| (s.primary_mem, s.worker_mem) = (0.0, 1.0)).is_ok());
+    }
 
     #[test]
     fn urls() {

@@ -1,6 +1,6 @@
 [package]
 name = "paper-router"
-version = "0.2.0"
+version = "0.2.0-keda2"
 edition = "2021"
 rust-version = "1.80"
 description = "Router for the Paper MCP stack: sends heavy calls to extra Paper copies, keeps edits ordered per file"

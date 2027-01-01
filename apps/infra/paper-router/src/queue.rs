@@ -40,6 +40,23 @@ pub struct Slot {
     queue: Arc<HeavyQueue>,
 }
 
+impl Slot {
+    /// Give the slot up and queue the same call again in one step, so a newer call cannot
+    /// get ahead of it in between.
+    pub fn requeue(mut self, seq: u64, may: May) -> Waiting {
+        let (tx, rx) = oneshot::channel();
+        let queue = self.queue.clone();
+        {
+            let mut q = lock(&queue.inner);
+            q.waiting.insert(seq, Waiter { may, tx });
+            drop(self.load.take());
+        }
+        // Dropping the emptied slot dispatches.
+        drop(self);
+        Waiting { seq, queue, rx }
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         drop(self.load.take());
@@ -184,6 +201,31 @@ mod tests {
         assert!(d.rx.try_recv().is_err());
         drop(sa);
         assert_eq!(d.rx.try_recv().unwrap().backend.name, "primary");
+    }
+
+    #[test]
+    fn a_requeued_call_stays_ahead_of_newer_calls() {
+        let b = backends();
+        b[1].healthy.store(true, Ordering::Relaxed);
+        let q = HeavyQueue::new(b.clone());
+        let mut other = q.enqueue(q.ticket(), ANY);
+        let old = q.ticket();
+        let mut a = q.enqueue(old, ANY);
+        let mut newer = q.enqueue(q.ticket(), ANY);
+        let on_primary = other.rx.try_recv().unwrap();
+        let on_extra = a.rx.try_recv().unwrap();
+        assert_eq!(on_extra.backend.name, "extra0");
+        // the extra fails
+        b[1].healthy.store(false, Ordering::Relaxed);
+        let only_primary = May {
+            primary: true,
+            extra: false,
+        };
+        let mut again = on_extra.requeue(old, only_primary);
+        assert_eq!(q.in_flight(), 3, "counted once");
+        drop(on_primary);
+        assert_eq!(again.rx.try_recv().unwrap().backend.name, "primary");
+        assert!(newer.rx.try_recv().is_ok(), "then the newer one");
     }
 
     #[test]

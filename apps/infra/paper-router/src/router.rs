@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use crate::config::{parse_url, Config, Mode};
 use crate::metrics::Metrics;
 use crate::proto::{self, Call, Group, Parsed};
-use crate::queue::{HeavyQueue, May, Slot};
+use crate::queue::{HeavyQueue, May, Slot, Waiting};
 use crate::scale::{encode, prom_value, Scaler, Seen};
 use crate::state::{choose, lock, Backend, Files, Hold, LoadGuard, Lock, SessSlot};
 
@@ -325,9 +325,23 @@ impl App {
 
     // ---------- scale ----------
 
-    /// Heavy calls queued or running, plus files with an edit queued or running.
+    /// Heavy calls queued or running, plus, in mode all, the edits queued or running. In
+    /// heavy-only mode an edit never uses an extra.
     pub fn demand(&self) -> usize {
-        self.queue.in_flight() + self.files.edit_demand()
+        let edits = match self.cfg.mode {
+            Mode::All => self.files.edit_demand(),
+            Mode::HeavyOnly => 0,
+        };
+        self.queue.in_flight() + edits
+    }
+
+    /// Changes when work that counts as demand arrived.
+    fn arrivals(&self) -> (u64, u64) {
+        let edits = match self.cfg.mode {
+            Mode::All => self.files.mark(),
+            Mode::HeavyOnly => 0,
+        };
+        (edits, self.queue.issued())
     }
 
     pub fn desired_replicas(&self) -> usize {
@@ -336,12 +350,12 @@ impl App {
 
     async fn scale_loop(self: Arc<Self>) {
         let mut scaler = Scaler::new(self.cfg.scale.clone());
-        let mut marks = (self.files.mark(), self.queue.issued());
+        let mut marks = self.arrivals();
         let mut tick = tokio::time::interval(SCALE_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let now_marks = (self.files.mark(), self.queue.issued());
+            let now_marks = self.arrivals();
             if now_marks != marks {
                 marks = now_marks;
                 scaler.touch();
@@ -846,6 +860,8 @@ impl App {
         // Whether earlier edits ended in time; None while waiting for them.
         let mut gated: Option<bool> = None;
         let mut extra_failed = false;
+        // The place taken again after a failure on an extra.
+        let mut requeued: Option<Waiting> = None;
         let died = || {
             text_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -859,7 +875,9 @@ impl App {
                 extra: !extra_failed && gated == Some(true),
             };
             let slot: Slot = {
-                let mut place = self.queue.enqueue(seq, may(gated));
+                let mut place = requeued
+                    .take()
+                    .unwrap_or_else(|| self.queue.enqueue(seq, may(gated)));
                 let gate = self.files.gate_from(
                     call.file_id.as_deref(),
                     cutoff,
@@ -910,16 +928,22 @@ impl App {
                     Err(f) => {
                         // Marked unhealthy before the slot is free, so no call follows.
                         app.extra_failed(&b, f);
-                        drop(slot);
-                        let _ = tx.send(Err(active));
+                        // Queued again before the slot is free, for the primary only.
+                        let only_primary = May {
+                            primary: true,
+                            extra: false,
+                        };
+                        let place = slot.requeue(seq, only_primary);
+                        // A client that went away drops the place with the message.
+                        let _ = tx.send(Err((active, place)));
                     }
                 }
             });
             match rx.await {
                 Ok(Ok(resp)) => return resp,
-                // Queue again, ahead of newer calls, for the primary only.
-                Ok(Err(a)) => {
+                Ok(Err((a, place))) => {
                     active = a;
+                    requeued = Some(place);
                     extra_failed = true;
                 }
                 Err(_) => return died(),
