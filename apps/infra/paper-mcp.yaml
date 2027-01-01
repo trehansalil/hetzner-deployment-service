@@ -258,6 +258,74 @@ data:
     DEAD_MARKERS = ("could not find paper", "target closed", "frame was detached", "render frame was disposed")
     _lock = threading.Lock()
     _inflight = [0]
+
+    # ---- metrics (Prometheus text format on METRICS_PORT, cluster-internal only) --
+    # queue_wait = time a heavy call waits for HEAVY_SEM; an extra Paper copy can
+    # remove this. call_seconds = time inside Paper, without that wait.
+    # during_heavy="1" marks calls that started while a heavy call was running.
+    METRICS_PORT = int(os.environ.get("METRICS_PORT", "9103"))
+    BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 30, 60, 120)
+    _mlock = threading.Lock()
+    _hist, _tools, _gauges = {}, {}, {"waiting": 0, "heavy_running": 0, "calls_running": 0}
+
+
+    def observe(name, labels, value):
+        with _mlock:
+            h = _hist.setdefault((name, labels), [0] * len(BUCKETS) + [0.0, 0])
+            for i, b in enumerate(BUCKETS):
+                if value <= b:
+                    h[i] += 1
+            h[-2] += value
+            h[-1] += 1
+
+
+    def gauge(name, delta):
+        with _mlock:
+            _gauges[name] += delta
+
+
+    def count_tool(name):
+        with _mlock:
+            if name not in _tools and (len(_tools) >= 80 or not re.fullmatch(r"[a-z_]{1,40}", str(name))):
+                name = "other"  # client-supplied text: keep the label set bounded
+            _tools[name] = _tools.get(name, 0) + 1
+
+
+    def tool_group(name):
+        if name in HEAVY:
+            return "heavy"
+        return "read" if str(name).startswith(("get_", "list_", "find_", "export_jsx")) else "edit"
+
+
+    def render_metrics():
+        with _mlock:
+            out = ["# TYPE paper_shim_%s gauge\npaper_shim_%s %d" % (k, k, v) for k, v in _gauges.items()]
+            out.append("# TYPE paper_shim_tool_calls_total counter")
+            out += ['paper_shim_tool_calls_total{tool="%s"} %d' % kv for kv in sorted(_tools.items())]
+            last = None
+            for (name, labels), h in sorted(_hist.items()):
+                if name != last:
+                    out.append("# TYPE %s histogram" % name)
+                    last = name
+                for b, c in zip(BUCKETS + ("+Inf",), h[:len(BUCKETS)] + [h[-1]]):
+                    out.append('%s_bucket{%s,le="%s"} %d' % (name, labels, b, c))
+                out.append("%s_sum{%s} %f\n%s_count{%s} %d" % (name, labels, h[-2], name, labels, h[-1]))
+        return ("\n".join(out) + "\n").encode()
+
+
+    class MetricsHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = render_metrics() if self.path == "/metrics" else b""
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
     _state = {"sid": None, "last_open": None, "down": False}
     _HDRS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 
@@ -391,14 +459,31 @@ data:
             hdrs["Content-Length"] = str(len(body))
             calls = tool_calls(body) if self.command == "POST" else []
             heavy = any(p.get("name") in HEAVY for p in calls)
+            for p in calls:
+                count_tool(p.get("name"))
             with _lock:
                 _inflight[0] += 1
             if heavy:
+                t0 = time.monotonic()
+                gauge("waiting", 1)
                 HEAVY_SEM.acquire()
+                gauge("waiting", -1)
+                observe("paper_shim_queue_wait_seconds", 'group="heavy"', time.monotonic() - t0)
+            group = "heavy" if heavy else tool_group(calls[0].get("name")) if calls else ""
+            labels = 'group="%s",during_heavy="%d"' % (group, _gauges["heavy_running"] > 0)
+            if heavy:
+                gauge("heavy_running", 1)
+            if calls:
+                gauge("calls_running", 1)
+            t1 = time.monotonic()
             try:
                 self.forward(body, hdrs, calls)
             finally:
+                if calls:
+                    observe("paper_shim_call_seconds", labels, time.monotonic() - t1)
+                    gauge("calls_running", -1)
                 if heavy:
+                    gauge("heavy_running", -1)
                     HEAVY_SEM.release()
                 with _lock:
                     _inflight[0] -= 1
@@ -445,6 +530,7 @@ data:
     if __name__ == "__main__":
         log("export shim listening", LISTEN)
         threading.Thread(target=health_loop, daemon=True).start()
+        threading.Thread(target=ThreadingHTTPServer(("", METRICS_PORT), MetricsHandler).serve_forever, daemon=True).start()
         ThreadingHTTPServer(LISTEN, H).serve_forever()
 kind: ConfigMap
 metadata:
@@ -595,6 +681,10 @@ spec:
         image: docker.io/library/python:3.12-alpine
         imagePullPolicy: IfNotPresent
         name: exportshim
+        ports:
+        - containerPort: 9103
+          name: metrics
+          protocol: TCP
         resources:
           limits:
             cpu: 200m
@@ -685,6 +775,24 @@ spec:
   selector:
     app: paper-mcp-auth
   sessionAffinity: None
+  type: ClusterIP
+---
+# Shim metrics for Prometheus. Separate Service, so no Ingress can reach it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: paper-mcp-metrics
+  namespace: infra
+  labels:
+    app.kubernetes.io/part-of: paper-mcp
+spec:
+  ports:
+  - name: metrics
+    port: 9103
+    protocol: TCP
+    targetPort: metrics
+  selector:
+    app: paper-mcp-auth
   type: ClusterIP
 ---
 apiVersion: networking.k8s.io/v1
