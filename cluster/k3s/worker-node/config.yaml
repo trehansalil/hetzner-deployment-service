@@ -1,0 +1,24 @@
+# k3s agent config of `portfolio-worker-1` (cx33, hel1), a general worker node.
+# Joined by hand on 2026-12-31. This file records that setup; nothing applies it.
+#
+# To rebuild the node:
+#   1. Create the server, attach it to the private network at 10.0.0.4
+#      (10.0.0.3 is reserved for docling-1) and apply the docling node firewall.
+#   2. Write this file to /etc/rancher/k3s/config.yaml (mode 0600). Put the join
+#      token in there on the node only; never commit it.
+#   3. Install the same k3s version as the server:
+#      INSTALL_K3S_VERSION="v1.34.5+k3s1" INSTALL_K3S_EXEC="agent" sh k3s-install.sh
+#   4. Import node-local images (see the header of apps/infra/paper-mcp.yaml).
+#
+# local-path volumes on this node are lost in a rebuild, and their PVCs stay
+# bound to the old volume until they are deleted.
+server: "https://10.0.0.2:6443"
+# token: set on the node only (/var/lib/rancher/k3s/server/node-token on portfolio)
+node-ip: "10.0.0.4"
+flannel-iface: "enp7s0"
+node-label:
+  - "role=worker"
+kubelet-arg:
+  - "system-reserved=memory=256Mi"
+  - "kube-reserved=memory=256Mi"
+  - "eviction-hard=memory.available<200Mi,nodefs.available<5%,imagefs.available<5%"

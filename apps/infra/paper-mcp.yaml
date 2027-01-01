@@ -12,7 +12,10 @@
 # LOCAL IMAGE: localhost/paper-desktop:0.5.16 is imported into the node's containerd
 # (imagePullPolicy: Never) -- CI/kubectl cannot pull it. If the node is rebuilt, re-import:
 #   k3s ctr -n k8s.io images import /mnt/HC_Volume_106759881/paper-image-build/paper-desktop.tar
-# Single-node only (pod must land on the node holding the image).
+# This pod is tied to `portfolio` by its local-path PVCs. The image is also imported on
+# portfolio-worker-1 (for private test copies). On that node, pin it so that kubelet
+# image cleanup does not remove it:
+#   k3s ctr -n k8s.io images label localhost/paper-desktop:0.5.16 io.cri-containerd.pinned=pinned
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -475,7 +478,7 @@ spec:
       containers:
       - env:
         - name: PAPER_ARGS
-          value: --disable-gpu --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing
+          value: --disable-gpu --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing --disable-dev-shm-usage --js-flags=--max-old-space-size=1200
         image: localhost/paper-desktop:0.5.16
         imagePullPolicy: Never
         livenessProbe:
