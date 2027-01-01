@@ -729,7 +729,7 @@ spec:
       # on the local shim. NO probes on purpose: the image is scratch (no shell) and the router listens
       # on 127.0.0.1, so no probe can work. A crash restarts only this container (kubelet), never Paper.
       - name: router
-        image: localhost/paper-router:TODO-OTHER-AGENT-TAG   # PLACEHOLDER: e.g. 0.1.0-<sha>, imported+pinned on portfolio
+        image: localhost/paper-router:0.1.0-edcf1a1   # built from apps/infra/paper-router, imported and pinned on both nodes
         imagePullPolicy: Never
         env:
         - {name: MODE, value: heavy-only}
