@@ -51,9 +51,9 @@ spec:
                     PREV="${WEEK}"; N=$((N + 1))
                     if [ "${N}" -le 3 ]; then KEEP="${KEEP} ${D}"; continue; fi
                     if [ "${REP}" = 1 ] && [ "${WEEKLY}" -lt 2 ]; then
-                      WEEKLY=$((WEEKLY + 1)); KEEP="${KEEP} ${D}"; continue
+                      WEEKLY=$((WEEKLY + 1)); KEEP="${KEEP} ${D}"; OLDEST=""; continue
                     fi
-                    if [ "${WEEKLY}" -lt 2 ]; then continue; fi
+                    if [ "${WEEKLY}" -lt 2 ]; then OLDEST="${D}"; continue; fi
                     OLDEST="${D}"
                     if [ "${REP}" = 1 ] && [ -z "${MONTHLY}" ] && [ "${DAY##*-}" -le 7 ]; then MONTHLY="${D}"; fi
                   done
