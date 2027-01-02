@@ -74,6 +74,7 @@ deploy-infra:
 	# through the migration validation window — they are pruned at decommission, not here.
 	# See apps/infra/MIGRATION.md Phase 5.
 	$(KUBECTL) apply -f apps/infra/cronjob-pod-cleanup.yaml -n $(INFRA_NS)
+	$(KUBECTL) apply -f apps/infra/cronjob-postgres-backup.yaml -n $(INFRA_NS)
 	# Paper MCP (paper-mcp.saliltrehan.com). Secrets paper-mcp-oauth / paper-exports-s3 are
 	# created out-of-band; image localhost/paper-desktop is node-local. See the file header.
 	$(KUBECTL) apply -f apps/infra/paper-mcp.yaml -n $(INFRA_NS)
