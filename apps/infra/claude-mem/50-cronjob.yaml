@@ -27,16 +27,40 @@ spec:
                 - |
                   set -eu
                   apk add --no-cache sqlite
+                  rm -rf /backup/.partial-*
                   TS="$(date +%Y%m%d-%H%M%S)"
                   DEST="/backup/${TS}"
-                  mkdir -p "${DEST}"
+                  TMP="/backup/.partial-${TS}"
+                  mkdir -p "${TMP}"
                   echo "Backing up SQLite DB to ${DEST}/claude-mem.db"
-                  sqlite3 /data/claude-mem.db ".backup '${DEST}/claude-mem.db'"
-                  echo "Pruning to the latest 14 dated backups"
+                  sqlite3 /data/claude-mem.db ".backup '${TMP}/claude-mem.db'"
+                  # Old copies are pruned only after the new one passes its check.
+                  [ "$(sqlite3 "${TMP}/claude-mem.db" 'pragma quick_check;')" = ok ]
+                  mv "${TMP}" "${DEST}"
                   cd /backup
-                  ls -1d */ 2>/dev/null | sort | head -n -14 | while read -r old; do
-                    echo "Removing old backup ${old}"
-                    rm -rf "${old}"
+                  # Keep 3 daily + 2 weekly + 1 monthly. Weekly = newest copy of a finished ISO week.
+                  # Monthly = newest older weekly copy from the first 7 days of a month; until one
+                  # exists, the oldest copy fills that slot.
+                  THIS_WEEK="$(date +%G%V)"; PREV=""; N=0; WEEKLY=0; MONTHLY=""; OLDEST=""; KEEP=""
+                  ALL="$(ls -1 | grep -E '^[0-9]{8}-[0-9]{6}$' | sort -r)"
+                  for D in ${ALL}; do
+                    DAY="$(echo "${D}" | cut -c1-4)-$(echo "${D}" | cut -c5-6)-$(echo "${D}" | cut -c7-8)"
+                    WEEK="$(date -d "${DAY} 00:00" +%G%V)"
+                    REP=0
+                    if [ "${WEEK}" != "${THIS_WEEK}" ] && [ "${WEEK}" != "${PREV}" ]; then REP=1; fi
+                    PREV="${WEEK}"; N=$((N + 1))
+                    if [ "${N}" -le 3 ]; then KEEP="${KEEP} ${D}"; continue; fi
+                    if [ "${REP}" = 1 ] && [ "${WEEKLY}" -lt 2 ]; then
+                      WEEKLY=$((WEEKLY + 1)); KEEP="${KEEP} ${D}"; OLDEST=""; continue
+                    fi
+                    if [ "${WEEKLY}" -lt 2 ]; then OLDEST="${D}"; continue; fi
+                    OLDEST="${D}"
+                    if [ "${REP}" = 1 ] && [ -z "${MONTHLY}" ] && [ "${DAY##*-}" -le 7 ]; then MONTHLY="${D}"; fi
+                  done
+                  KEEP="${KEEP} ${MONTHLY:-${OLDEST}}"
+                  echo "Keeping:${KEEP}"
+                  for D in ${ALL}; do
+                    case " ${KEEP} " in *" ${D} "*) ;; *) echo "Removing old backup ${D}"; rm -rf "./${D}";; esac
                   done
                   echo "Backup complete: ${DEST}"
               volumeMounts:

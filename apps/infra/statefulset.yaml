@@ -72,7 +72,8 @@ spec:
               memory: "64Mi"
             limits:
               cpu: "500m"
-              memory: "256Mi"
+              # 256Mi was OOM-killed by full scans of the claude_mem log tables (2027-01-01).
+              memory: "512Mi"
       volumes:
         - name: postgres-data
           persistentVolumeClaim:

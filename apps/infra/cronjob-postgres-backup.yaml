@@ -1,0 +1,98 @@
+# ─── CronJob: nightly dump of every Postgres database ─────────────────────────
+# Writes globals.sql (roles, including password hashes) and one <db>.dump
+# (pg_dump -Fc) per database to a dated folder on the Hetzner volume attached to
+# `portfolio`, then keeps the newest 3 folders.
+#
+# The folder must exist first (once, on portfolio):
+#   install -d -m 700 /mnt/HC_Volume_106759881/pg-backups
+# The job fails when the folder is not on the attached volume, so dumps never
+# fill the root disk.
+#
+# Restore one database into an empty one:
+#   pg_restore -h postgres -U "$POSTGRES_USER" -d <db> --exit-on-error <db>.dump
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: infra
+spec:
+  schedule: "37 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+        spec:
+          restartPolicy: Never
+          nodeSelector:
+            kubernetes.io/hostname: portfolio
+          containers:
+            - name: backup
+              image: pgvector/pgvector:pg16
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: infra-secrets
+                      key: POSTGRES_USER
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: infra-secrets
+                      key: POSTGRES_PASSWORD
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -euo pipefail
+                  umask 077
+                  # `type: Directory` only proves the path exists. Field 4 of mountinfo is the
+                  # folder's path inside its filesystem: /pg-backups on the volume, and the
+                  # full /mnt/... path if it sits on the root disk.
+                  if [ "$(awk '$5=="/backup"{print $4}' /proc/self/mountinfo)" != "/pg-backups" ]; then
+                    echo "Backup folder is not on the attached volume" >&2
+                    exit 1
+                  fi
+                  cd /backup
+                  rm -rf .partial-*
+                  TS="$(date +%Y%m%d-%H%M%S)"
+                  TMP=".partial-${TS}"
+                  mkdir "${TMP}"
+                  pg_dumpall --globals-only > "${TMP}/globals.sql"
+                  DBS="$(psql -d postgres -Atc 'select datname from pg_database where not datistemplate')"
+                  while IFS= read -r DB; do
+                    pg_dump -d "${DB}" -Fc -Z4 -f "${TMP}/${DB}.dump"
+                    # Reads the whole archive, so a damaged dump fails here.
+                    pg_restore -f /dev/null "${TMP}/${DB}.dump"
+                    echo "${DB}: $(stat -c %s "${TMP}/${DB}.dump") bytes"
+                  done <<< "${DBS}"
+                  mv "${TMP}" "${TS}"
+                  # Prune only after the new dump is complete.
+                  ls -1 | grep -E '^[0-9]{8}-[0-9]{6}$' | sort -r | tail -n +4 | while read -r OLD; do
+                    echo "Removing old backup ${OLD}"
+                    rm -rf "./${OLD}"
+                  done
+                  echo "Backup complete: ${TS}"
+              resources:
+                requests:
+                  cpu: "50m"
+                  memory: "64Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "256Mi"
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            - name: backup
+              hostPath:
+                path: /mnt/HC_Volume_106759881/pg-backups
+                type: Directory
